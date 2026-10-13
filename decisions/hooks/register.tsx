@@ -317,19 +317,37 @@ export const register: Register = on => {
     }
 
     // ── Top: list view ──────────────────────────────────────────
+    // A section header: label, count, then a rule to the edge.
+    const rule = (label: string, color: string, note?: string) => (
+      <Box flexDirection="row" gap={2}>
+        <Text color={color} bold>{label}</Text>
+        {note ? <Text dimColor>{note}</Text> : null}
+        <Box flexGrow={1} flexShrink={1}>
+          <Text dimColor wrap="truncate-end">{'─'.repeat(Math.max(10, cols))}</Text>
+        </Box>
+      </Box>
+    )
+
+    // One line per card, its hint under it; single lines never mis-wrap.
     const row = (item: Item) => {
       const k = KINDS[item.kind]
       const n = pos(item)
       const rec = optionsOf(item).find(o => o.recommended)
-      const hint = item.answer ? (item.note ? '✎ commented' : `✓ ${item.answer}`) : item.links ?? (rec && `★ ${rec.label}`)
+      const hint = item.answer ? (item.note ? `✎ ${item.note}` : `✓ ${item.answer}`) : item.links ?? (rec && `★ ${rec.label}`)
       return (
-        <Box key={`row-${item.id}`} flexDirection="row" gap={3} paddingX={2} marginBottom={1}>
-          <Text color={item.answer ? 'subtle' : k.color} bold>{`${k.icon} ${n}`}</Text>
-          <Box flexDirection="column" flexGrow={1} flexShrink={1}>
-            <Text bold={!item.answer} dimColor={!!item.answer} wrap="wrap">{item.title}</Text>
-            {hint && <Text dimColor wrap="truncate-end">{hint}</Text>}
+        <Box key={`row-${item.id}`} flexDirection="column" paddingLeft={1}>
+          <Box flexDirection="row" gap={2}>
+            <Text color={item.answer ? 'subtle' : k.color} bold>{String(n).padStart(2)}</Text>
+            <Box flexGrow={1} flexShrink={1}>
+              <Text bold={!item.answer} dimColor={!!item.answer} wrap="truncate-end">{item.title}</Text>
+            </Box>
+            <Button key={`open-${item.id}`} label="Open ›" plain hotkey={n <= 9 ? String(n) : undefined} onPress={go(item.id)} />
           </Box>
-          <Button key={`open-${item.id}`} label="Open" hotkey={n <= 9 ? String(n) : undefined} onPress={go(item.id)} />
+          {hint ? (
+            <Box paddingLeft={4}>
+              <Text dimColor wrap="truncate-end">{hint}</Text>
+            </Box>
+          ) : null}
         </Box>
       )
     }
@@ -337,36 +355,37 @@ export const register: Register = on => {
     const listView = () => {
       if (list.length === 0)
         return (
-          <Box flexDirection="column" paddingX={3} paddingY={2} gap={1}>
+          <Box flexDirection="column" paddingX={2} paddingY={1} gap={1}>
             <Text bold>Nothing waiting on you</Text>
             <Text dimColor>Decisions, tasks and messages land here as agents report.</Text>
           </Box>
         )
-      // Each row takes ~3 lines, each section header ~3: show what fits, say what doesn't.
-      let budget = topRows - 6
+      const groups: [string, string, Item[]][] = [
+        ...ORDER.map(k => [`${KINDS[k].icon} ${KINDS[k].label.toUpperCase()}`, KINDS[k].color, list.filter(i => i.kind === k && !i.answer)] as [string, string, Item[]]),
+        ['✓ ANSWERED · waiting for Claude', 'subtle', list.filter(i => i.answer)],
+      ]
+      // Header 2 lines, each section 2, each card 3: show what fits, say what doesn't.
+      let budget = topRows - 4
       const shown = new Set<string>()
-      for (const k of ORDER) {
-        const of = list.filter(i => i.kind === k)
+      for (const [, , of] of groups) {
         if (!of.length) continue
-        budget -= 3
+        budget -= 2
         for (const i of of) if ((budget -= 3) >= 0) shown.add(i.id)
       }
       const hidden = list.length - shown.size
       return (
-        <Box flexDirection="column" paddingX={2} paddingY={2} gap={1}>
-          <Box flexDirection="column" paddingX={1} gap={1}>
+        <Box flexDirection="column" paddingX={2} paddingTop={1} gap={1}>
+          <Box flexDirection="row" gap={2}>
             <Text bold>Needs you</Text>
             <Text dimColor>{summary(list) || 'all answered, waiting for Claude'}</Text>
           </Box>
-          {ORDER.filter(k => list.some(i => i.kind === k && shown.has(i.id))).map(k => (
-            <Box key={`sec-${k}`} flexDirection="column" gap={1} marginTop={2}>
-              <Box paddingX={1}>
-                <Text color={KINDS[k].color} bold>{KINDS[k].label.toUpperCase()}</Text>
-              </Box>
-              {list.filter(i => i.kind === k && shown.has(i.id)).map(row)}
+          {groups.filter(([, , of]) => of.some(i => shown.has(i.id))).map(([label, color, of]) => (
+            <Box key={`sec-${label}`} flexDirection="column" gap={1} marginTop={1}>
+              {rule(label, color, String(of.length))}
+              {of.filter(i => shown.has(i.id)).map(row)}
             </Box>
           ))}
-          {hidden > 0 && <Box paddingX={1}><Text color="warning">{`+ ${hidden} more: answer some, or widen the pane`}</Text></Box>}
+          {hidden > 0 && <Text color="warning">{`+ ${hidden} more — answer some, or make the pane taller`}</Text>}
         </Box>
       )
     }
@@ -378,24 +397,26 @@ export const register: Register = on => {
       const live = ag.status === 'running' || ag.status === 'waiting'
       const quiet = a ? now - a.at : 0
       const stale = ag.status === 'running' && a && quiet > STALE_MS
-      const right = a ? `${ago(now - a.first)} · ${a.calls} calls` : ''
+      const stats = a ? `${ago(now - a.first)} · ${a.calls} calls` : ''
+      const line2 = !a ? '' : !live ? '' : stale ? `quiet for ${ago(quiet)} · last: ${a.last}` : `↳ ${a.last} · ${ago(quiet)} ago`
       return (
-        <Box key={`ag-${ag.id}`} flexDirection="column" paddingLeft={2 + depth * 3} marginBottom={1}>
+        <Box key={`ag-${ag.id}`} flexDirection="column" paddingLeft={1 + depth * 3}>
           <Box flexDirection="row" gap={2}>
             <Text color={stale ? 'warning' : s.color}>{stale ? '⏸' : s.icon}</Text>
             <Box flexGrow={1} flexShrink={1}>
               <Text bold={live} dimColor={!live} wrap="truncate-end">{ag.description || ag.name || ag.type}</Text>
             </Box>
-            {a && live && <Text color={s.color}>{spark(a, now)}</Text>}
-            <Text dimColor>{right}</Text>
+            {a && live ? <Box flexShrink={0}><Text color={s.color}>{spark(a, now)}</Text></Box> : null}
+            {!live && stats ? <Box flexShrink={0}><Text dimColor>{stats}</Text></Box> : null}
           </Box>
-          {a && live && (
-            <Box paddingLeft={3}>
-              <Text color={stale ? 'warning' : undefined} dimColor={!stale} wrap="truncate-end">
-                {stale ? `quiet for ${ago(quiet)} · last: ${a.last}` : `↳ ${a.last}  · ${ago(quiet)} ago`}
-              </Text>
+          {line2 ? (
+            <Box flexDirection="row" gap={2} paddingLeft={3}>
+              <Box flexGrow={1} flexShrink={1}>
+                <Text color={stale ? 'warning' : undefined} dimColor={!stale} wrap="truncate-end">{line2}</Text>
+              </Box>
+              <Box flexShrink={0}><Text dimColor>{stats}</Text></Box>
             </Box>
-          )}
+          ) : null}
         </Box>
       )
     }
@@ -428,13 +449,9 @@ export const register: Register = on => {
         agents.length - live.length && `${agents.length - live.length} finished`,
       ].filter(Boolean).join('  ·  ')
       return (
-        <Box flexDirection="column" paddingX={2} gap={1}>
-          <Text dimColor>{'─'.repeat(Math.max(10, cols - 4))}</Text>
-          <Box flexDirection="column" paddingX={1}>
-            <Text bold>Agents</Text>
-            <Text dimColor>{agents.length ? head : 'No subagents in this session yet'}</Text>
-          </Box>
-          <Box flexDirection="column">{tree.map(([a, d]) => agentRow(a, d))}</Box>
+        <Box flexDirection="column" paddingX={2} gap={1} marginTop={1}>
+          {rule('⚙ AGENTS', 'claude', agents.length ? head : 'none yet')}
+          <Box flexDirection="column" gap={1}>{tree.map(([a, d]) => agentRow(a, d))}</Box>
         </Box>
       )
     }
@@ -452,9 +469,11 @@ export const register: Register = on => {
     function contextView(m: Meter | null) {
       if (!m?.parts.length) return null
       return (
-        <Box flexDirection="column" paddingX={3} marginTop={1}>
-          <Text bold>Context <Text dimColor>{m.pct}% used{m.compactAt ? ` · compacts at ${k(m.compactAt)}` : ''}</Text></Text>
-          <Text dimColor wrap="wrap">{m.parts.map(p => `${p.name} ${p.pct}%`).join('  ·  ')}</Text>
+        <Box flexDirection="column" paddingX={2} gap={1} marginTop={1}>
+          {rule('▤ CONTEXT', heat(m.pct, 60, 80), `${m.pct}% used${m.compactAt ? ` · compacts at ${k(m.compactAt)}` : ''}`)}
+          <Box paddingLeft={1}>
+            <Text dimColor wrap="wrap">{m.parts.map(p => `${p.name} ${p.pct}%`).join('  ·  ')}</Text>
+          </Box>
         </Box>
       )
     }
