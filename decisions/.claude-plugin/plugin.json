@@ -1,0 +1,9 @@
+{
+  "name": "decisions",
+  "version": "0.6.0",
+  "description": "Side pane collecting every open decision, task and message waiting on you",
+  "types": "./types/index.d.ts",
+  "author": {
+    "name": "Sebastian Schmid"
+  }
+}

@@ -1,0 +1,5 @@
+{
+  "name": "sebastian-mods",
+  "owner": { "name": "Sebastian Schmid" },
+  "plugins": [{ "name": "decisions", "source": "./decisions" }]
+}
