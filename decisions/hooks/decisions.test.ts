@@ -22,9 +22,11 @@ for (const surface of ['terminal', 'desktop'] as const) {
     for (const op of ['command.register', 'tool.register', 'ui.open', 'ui.toast', 'clock.every'] as const)
       on(op as never, (async () => ({ value: undefined })) as never)
     on('session.id' as never, (async () => ({ value: 's1' })) as never)
+    on('session.root' as never, (async () => ({ value: '/x/personal' })) as never)
     on('agent.list' as never, (async () => ({ value: [AGENT] })) as never)
     on('store.get' as never, (async (_$: unknown, e: { key: string }) => ({ value: store[e.key] })) as never)
     on('store.set' as never, (async (_$: unknown, e: { key: string; value: unknown }) => { store[e.key] = e.value; return { value: undefined } }) as never)
+    on('store.keys' as never, (async () => ({ value: Object.keys(store) })) as never)
     on('tool.call', async (_$, e) => ({ result: 'ok' }) as never)
     await $.session.start({ cwd: '/' } as never)
     const call = (x: object) => $.tool.call({ tool: 'mcp__decisions__item', tool_use_id: String(Math.random()), ...x } as never) as Promise<any>
@@ -32,7 +34,8 @@ for (const surface of ['terminal', 'desktop'] as const) {
     expect((await call({ action: 'add', kind: 'decide', title: 'OK?', options: [{ label: 'OK' }] })).isError).toBe(true)
     await call({ action: 'add', kind: 'do', title: 'Oxeia repoint', why: 'alarm fires hourly', steps: 'org `313964465`' })
     await call({ action: 'add', ...DECIDE, agentId: 'ag1' })
-    expect((store.sessions as any).s1.items).toHaveLength(2)
+    expect((store['session:s1'] as any).items).toHaveLength(2)
+    expect((store['session:s1'] as any).name).toBe('personal')
     expect(status).not.toContain('ctx')
     const footer = await $.ui.mount({ plugin: 'decisions', surface, component: 'SessionMode', props: { modes: ['focus'] }, viewport: { columns: 120, rows: 1 } } as never)
     expect(await footer.find({ text: /ctx ▓▓▓▓▓░░░ 62%/ })).toBeDefined()
@@ -64,5 +67,71 @@ for (const surface of ['terminal', 'desktop'] as const) {
 
     await call({ action: 'resolve', id: '2' })
     expect(await ui.find({ text: 'Nudge in the decline dialog?' })).toBeUndefined()
+  })
+}
+
+const REMOTE = { kind: 'decide', id: '1', title: 'Ship the pricing page?', why: 'Copy is done.', recommendation: 'Ship.', next: 'I merge.', options: [{ label: 'Ship', effect: 'goes live', recommended: true }, { label: 'Wait', effect: 'stays draft' }] }
+
+for (const surface of ['terminal', 'desktop'] as const) {
+  test(`master view on ${surface}`, async ($, on) => {
+    const store: Record<string, unknown> = {
+      // a session still on the old single key: migrated, then kept as ended
+      sessions: { old: { at: 1, items: [{ id: '1', kind: 'later', title: 'old one' }] } },
+      'session:s2': { at: Date.now(), name: 'eagle-eye', items: [REMOTE], agents: [{ description: 'Write tests', status: 'running', last: 'Bash bun test', at: Date.now() }] },
+      'session:s3': { at: Date.now() - 5 * 60_000, name: 'gone', items: [REMOTE], agents: [] },
+    }
+    const sends: { to: unknown; text: string }[] = []
+    const prompts: string[] = []
+    on('prompt.submit', async (_$, e) => { prompts.push(e.text); return { text: e.text } as never })
+    on('session.start', async (_$, e) => e as never)
+    on('session.end', async () => ({ sessionId: 's1' }) as never)
+    on('session.receive', async (_$, e) => ({ text: e.text }) as never)
+    on('session.measure', async (_$, e) => e as never)
+    on('session.usage' as never, (async () => ({ value: { startedAt: 0, context: { window: 200000, percent: 10 }, rateLimits: [] } })) as never)
+    for (const op of ['command.register', 'tool.register', 'ui.open', 'ui.toast', 'ui.status', 'clock.every'] as const)
+      on(op as never, (async () => ({ value: undefined })) as never)
+    on('session.id' as never, (async () => ({ value: 's1' })) as never)
+    on('session.root' as never, (async () => ({ value: '/x/personal' })) as never)
+    on('session.send', async (_$, e) => { sends.push({ to: e.to, text: e.text }); return { isDelivered: true } as never })
+    on('agent.list' as never, (async () => ({ value: [] })) as never)
+    on('store.get' as never, (async (_$: unknown, e: { key: string }) => ({ value: store[e.key] })) as never)
+    on('store.set' as never, (async (_$: unknown, e: { key: string; value: unknown }) => { store[e.key] = e.value; return { value: undefined } }) as never)
+    on('store.delete' as never, (async (_$: unknown, e: { key: string }) => { delete store[e.key]; return { value: undefined } }) as never)
+    on('store.keys' as never, (async () => ({ value: Object.keys(store) })) as never)
+    on('tool.call', async (_$, e) => (e.tool === 'ListAgents'
+      ? { result: { listing: '', sections: [{ kind: 'cloud', total: 1, rows: [{ name: 'fix-ci', status: 'running' }] }] } }
+      : { result: 'ok' }) as never)
+    await $.session.start({ cwd: '/' } as never)
+    expect(store.sessions).toBeUndefined()
+    expect((store['session:old'] as any).ended).toBe(true)
+
+    const call = (x: object) => $.tool.call({ tool: 'mcp__decisions__item', tool_use_id: String(Math.random()), ...x } as never) as Promise<any>
+    await call({ action: 'add', kind: 'do', title: 'Rotate key', why: 'leaked', steps: '1. rotate' })
+
+    const ui = await $.ui.mount({ plugin: 'decisions', surface, component: 'Pane', requestId: 'decisions', props: PANE, viewport: { columns: 90, rows: 70 } } as never)
+    expect(await ui.find({ text: 'Ship the pricing page?' })).toBeUndefined()
+
+    expect((await $.command.run({ command: 'decisions-master', args: '' } as never) as any).text).toContain('Master view on')
+    expect(store['master:s1']).toBe(true)
+    // the live session's card shows, numbered first (decide), with where it came from; the stale one does not
+    expect(await ui.find({ text: 'Ship the pricing page?' })).toBeDefined()
+    expect(await ui.find({ text: /◇ eagle-eye/ })).toBeDefined()
+    expect(await ui.find({ text: 'gone' })).toBeUndefined()
+    expect(await ui.find({ text: 'Write tests' })).toBeDefined()
+    expect(await ui.find({ text: /fix-ci · cloud · running/ })).toBeDefined()
+
+    // answering it messages the owning session with its own id, not a prompt here
+    await ui.press({ key: 'open-s2:1' })
+    await ui.press({ key: 'opt-s2:1-0' })
+    expect(sends.at(-1)).toEqual({ to: 's2', text: '[item 1] Ship the pricing page? → Ship' })
+    expect(prompts).toHaveLength(0)
+    expect(await ui.find({ text: /✓ Ship/ })).toBeDefined()
+
+    // as the owner: a master's answer marks the card here too
+    await $.session.receive({ origin: { kind: 'peer' }, text: '[item 1] Rotate key → Done' } as never)
+    expect((store['session:s1'] as any).items[0].answer).toBe('Done')
+
+    await $.session.end({ reason: 'exit' } as never)
+    expect((store['session:s1'] as any).ended).toBe(true)
   })
 }

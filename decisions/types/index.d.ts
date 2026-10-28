@@ -15,6 +15,8 @@ export type Item = {
   source?: string
   answer?: string
   note?: string
+  /** Set on another session's card as the master view shows it. */
+  origin?: { sid: string; session: string; id: string }
 }
 
 /** What one subagent did, from its tool calls. */
@@ -32,6 +34,15 @@ export type Meter = {
   compactAt?: number
 }
 
+/** One agent of a session, as it publishes it for the master view. */
+export type AgentSnap = { description: string; status: string; last?: string; at?: number }
+
+/** What each session keeps in the store under `session:<id>`, refreshed every 15 s. */
+export type Snapshot = { at: number; name: string; items: Item[]; agents: AgentSnap[]; ended?: boolean }
+
+/** A session ListAgents can reach: local peers, cloud and Remote Control sessions. */
+export type Reachable = { name: string; kind: string; status?: string }
+
 declare module 'claude-code' {
   interface PluginState {
     decisions: {
@@ -41,6 +52,10 @@ declare module 'claude-code' {
       activity: Record<string, Activity>
       tick: number
       meter: Meter | null
+      master: boolean
+      peers: Record<string, Snapshot>
+      reachable: Reachable[]
+      sent: Record<string, { answer: string; note?: string }>
     }
   }
 }

@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { AgentInfo, Register } from 'claude-code'
 
-import type { Activity, Item, Kind, Meter, Option } from '../types'
+import type { Activity, AgentSnap, Item, Kind, Meter, Option, Reachable, Snapshot } from '../types'
 
 const PANE = 'decisions'
 const TITLE = 'Needs you'
@@ -11,6 +11,8 @@ const BUCKET_MS = 30_000
 const BUCKETS = 10 // sparkline covers the last 5 minutes
 const SPARK = '▁▂▃▄▅▆▇█'
 const KEEP_SESSIONS = 20
+const BEAT_MS = 15_000
+const LIVE_MS = 60_000 // a session that has not published for this long is gone
 
 const items = atom({ plugin: 'decisions', key: 'items' } as const, [])
 const open = atom({ plugin: 'decisions', key: 'open' } as const, null)
@@ -18,6 +20,10 @@ const commenting = atom({ plugin: 'decisions', key: 'commenting' } as const, nul
 const activity = atom({ plugin: 'decisions', key: 'activity' } as const, {})
 const tick = atom({ plugin: 'decisions', key: 'tick' } as const, 0)
 const meter = atom({ plugin: 'decisions', key: 'meter' } as const, null)
+const master = atom({ plugin: 'decisions', key: 'master' } as const, false)
+const peers = atom({ plugin: 'decisions', key: 'peers' } as const, {})
+const reachable = atom({ plugin: 'decisions', key: 'reachable' } as const, [])
+const sent = atom({ plugin: 'decisions', key: 'sent' } as const, {})
 
 const KINDS: Record<Kind, { label: string; icon: string; color: string }> = {
   decide: { label: 'To decide', icon: '◆', color: 'warning' },
@@ -93,19 +99,69 @@ const spark = (a: Activity, now: number) => {
   return counts.map(c => (c === 0 ? '·' : SPARK[Math.min(7, Math.round((c / max) * 7))])).join('')
 }
 
-// Items are saved per session, so --continue / --resume brings them back.
-async function save($: any, list: Item[]) {
+const isLive = (a: { status: string }) => a.status === 'running' || a.status === 'waiting' || a.status === 'pending'
+
+// Each session keeps its own key, so --continue / --resume brings its cards back,
+// and a master session reads every other one. One key each: concurrent writes never collide.
+async function save($: any, extra?: Partial<Snapshot>) {
   const sid = await $.session.id()
-  const all = ((await $.store.get('sessions')) ?? {}) as Record<string, { at: number; items: Item[] }>
-  all[sid] = { at: Date.now(), items: list }
-  // ponytail: keeps the 20 newest sessions; older ones are dropped.
-  const keep = Object.entries(all).sort((x, y) => y[1].at - x[1].at).slice(0, KEEP_SESSIONS)
-  await $.store.set('sessions', Object.fromEntries(keep))
+  const acts = await read($, activity)
+  const agents: AgentSnap[] = (await $.agent.list()).filter(isLive).map((a: AgentInfo) => {
+    const act = acts[a.id]
+    return { description: a.description || a.name || a.type, status: a.status, ...(act ? { last: act.last, at: act.at } : {}) }
+  })
+  const snap: Snapshot = { at: Date.now(), name: base(await $.session.root()) ?? sid.slice(0, 8), items: await read($, items), agents, ...extra }
+  await $.store.set(`session:${sid}`, snap)
 }
+
+// The old single `sessions` key becomes one key per session; then the 20 newest are kept.
+async function tidy($: any) {
+  const old = (await $.store.get('sessions')) as Record<string, { at: number; items: Item[] }> | undefined
+  if (old) {
+    const have = await $.store.keys()
+    for (const [sid, s] of Object.entries(old))
+      if (!have.includes(`session:${sid}`)) await $.store.set(`session:${sid}`, { at: s.at, name: sid.slice(0, 8), items: s.items, agents: [], ended: true })
+    await $.store.delete('sessions')
+  }
+  const all = await snapshots($)
+  for (const [sid] of all.sort((x, y) => y[1].at - x[1].at).slice(KEEP_SESSIONS)) await $.store.delete(`session:${sid}`)
+}
+
+async function snapshots($: any): Promise<[string, Snapshot][]> {
+  const keys = ((await $.store.keys()) as string[]).filter(k => k.startsWith('session:'))
+  const out: [string, Snapshot][] = []
+  for (const k of keys) {
+    const s = (await $.store.get(k)) as Snapshot | undefined
+    if (s) out.push([k.slice('session:'.length), s])
+  }
+  return out
+}
+
+// Master view: every other live session's snapshot, and every session ListAgents can reach.
+let beats = 0
+async function refresh($: any) {
+  if (!(await read($, master))) return
+  const sid = await $.session.id()
+  const now = Date.now()
+  const live = (await snapshots($)).filter(([id, s]) => id !== sid && !s.ended && now - s.at < LIVE_MS)
+  await update($, peers, () => Object.fromEntries(live))
+  // An answer shown ahead of the other session's next publish; dropped once its card is gone.
+  const known = new Set(live.flatMap(([id, s]) => s.items.map(i => `${id}:${i.id}`)))
+  await update($, sent, all => Object.fromEntries(Object.entries(all).filter(([k]) => known.has(k))))
+  if (beats++ % 4 !== 0) return // ponytail: ListAgents every 4th beat (~1 min); it may ask the cloud
+  const r = await $.tool.call({ tool: 'ListAgents' }).catch(() => undefined)
+  const sections = (r?.result as { sections?: { kind: string; rows: { name?: string; id?: string; status?: string }[] }[] })?.sections
+  if (sections)
+    await update($, reachable, () => sections.flatMap(s => s.rows.map(row => ({ name: row.name ?? row.id ?? '?', kind: s.kind, ...(row.status ? { status: row.status } : {}) }))))
+}
+
+// What the master sends back, and the owner reads: "[item 3] Title → Choice" or "[item 3] Title — comment: …".
+const ANSWER = /\[item (\d+)\] .*?(?: — comment: (.+)| → (.+))$/m
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({ name: 'decisions', description: 'Open the Needs-you pane' })
+    await $.command.register({ name: 'decisions-master', description: "Toggle master view: every local session's cards and agents in this pane" })
     await $.tool.register({
       name: 'item',
       isDeferred: false,
@@ -117,7 +173,7 @@ export const register: Register = on => {
         'decide needs why, recommendation, options (label = the outcome, effect = what happens, one recommended) and next; ' +
         'do/send need why and steps; later needs why and next. Resolve it once settled. ' +
         'Style: Smart Brevity, short bullets, no filler. For do/send, steps are numbered and explicit, one action each: the exact URL, button label, field and value to paste, and end with a line "✅ Done when: …" saying how they can tell it worked. One step too many beats one too few. ' +
-        'Answers and comments arrive as prompts starting with "[item <id>]".',
+        'Answers and comments arrive as prompts starting with "[item <id>]", or as a message from the person\'s master session in the same form: act on both alike.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -148,13 +204,47 @@ export const register: Register = on => {
       },
     })
     const sid = await $.session.id()
-    const saved = ((await $.store.get('sessions')) ?? {}) as Record<string, { items: Item[] }>
-    if (saved[sid]?.items?.length && !(await read($, items)).length) await update($, items, () => saved[sid].items)
+    await tidy($)
+    const saved = (await $.store.get(`session:${sid}`)) as Snapshot | undefined
+    if (saved?.items?.length && !(await read($, items)).length) await update($, items, () => saved.items)
+    if (await $.store.get(`master:${sid}`)) await update($, master, () => true)
+    await save($)
     // Redraw the agent overview every 5 s so ages and staleness move.
     $.clock.every(5_000, () => void update($, tick, n => (n ?? 0) + 1))
+    // Heartbeat: publish this session for any master, and as master read the others.
+    $.clock.every(BEAT_MS, () => void save($).then(() => refresh($)))
+    void refresh($)
     void $.ui.open({ id: PANE, title: TITLE })
     await measure($)
     return next(e)
+  })
+
+  // A session that ends drops out of every master view at once.
+  on('session.end', async ($, e, next) => {
+    await save($, { ended: true })
+    return next(e)
+  })
+
+  // An answer pressed in a master session lands on the card here too, then reaches the model.
+  on('session.receive', async ($, e, next) => {
+    const m = e.origin.kind === 'peer' ? ANSWER.exec(e.text) : null
+    if (m && (await read($, items)).some(i => i.id === m[1])) {
+      const list = await update($, items, l => l.map(i => (i.id === m[1] ? { ...i, answer: m[2] ? 'comment' : (m[3] ?? '').trim(), ...(m[2] ? { note: m[2].trim() } : {}) } : i)))
+      showStatus($, list)
+      await save($)
+    }
+    return next(e)
+  })
+
+  on('command.run', { command: 'decisions-master' }, async $ => {
+    const sid = await $.session.id()
+    const isOn = await update($, master, m => !m)
+    if (isOn) await $.store.set(`master:${sid}`, true)
+    else await $.store.delete(`master:${sid}`)
+    beats = 0
+    await refresh($)
+    await $.ui.open({ id: PANE, title: TITLE })
+    return { text: isOn ? 'Master view on: cards and agents of every local session show in the Needs-you pane.' : 'Master view off.' }
   })
 
   on('session.measure', async ($, e, next) => {
@@ -209,7 +299,7 @@ export const register: Register = on => {
       const list = await update($, items, l => l.filter(i => i.id !== a.id))
       await update($, open, o => (o === a.id ? null : o))
       showStatus($, list)
-      await save($, list)
+      await save($)
       return { result: `Resolved item ${a.id}.` }
     }
     const problem = check(a)
@@ -226,7 +316,7 @@ export const register: Register = on => {
       return [...l, item]
     })
     showStatus($, list)
-    await save($, list)
+    await save($)
     const pos = ordered(list).findIndex(i => i.id === id) + 1
     $.ui.toast(`${KINDS[a.kind!].icon} ${pos}  ${a.title}`)
     return { result: `Added item ${id} (shown as number ${pos}).` }
@@ -234,7 +324,14 @@ export const register: Register = on => {
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text, Button, Input, Markdown } = $.ui.resolve(e) as any
-    const list = ordered(await read($, items))
+    const isMaster = await read($, master)
+    const others = isMaster ? Object.entries(await read($, peers)) : []
+    const answered = await read($, sent)
+    const far = isMaster ? await read($, reachable) : []
+    // In master view another session's card is numbered with ours, its id made unique by the session.
+    const theirs = others.flatMap(([sid, s]) =>
+      s.items.map(i => ({ ...i, ...answered[`${sid}:${i.id}`], id: `${sid}:${i.id}`, origin: { sid, session: s.name, id: i.id } })))
+    const list = ordered([...(await read($, items)), ...theirs])
     const openId = await read($, open)
     const selected = list.find(i => i.id === openId)
     const writing = await read($, commenting)
@@ -248,11 +345,18 @@ export const register: Register = on => {
     const pos = (item: Item) => list.indexOf(item) + 1
 
     const answer = async (item: Item, choice: string, note?: string) => {
-      const next = await update($, items, l => l.map(i => (i.id === item.id ? { ...i, answer: note ? i.answer ?? 'comment' : choice, note } : i)))
+      const id = item.origin?.id ?? item.id
+      const msg = note ? `[item ${id}] ${item.title} — comment: ${note}` : `[item ${id}] ${item.title} → ${choice}`
       await update($, commenting, () => null)
       await update($, open, () => null)
-      await save($, next)
-      const msg = note ? `[item ${item.id}] ${item.title} — comment: ${note}` : `[item ${item.id}] ${item.title} → ${choice}`
+      if (item.origin) {
+        const r = await $.session.send({ to: { sessionId: item.origin.sid }, text: msg })
+        if (!r.isDelivered) return $.ui.toast(`Not sent to ${item.origin.session}: ${r.reason}`)
+        await update($, sent, all => ({ ...all, [item.id]: { answer: note ? item.answer ?? 'comment' : choice, ...(note ? { note } : {}) } }))
+        return
+      }
+      await update($, items, l => l.map(i => (i.id === item.id ? { ...i, answer: note ? i.answer ?? 'comment' : choice, note } : i)))
+      await save($)
       await $.prompt.submit({ text: msg, asUser: true })
     }
     const go = (id: string | null) => async () => {
@@ -280,7 +384,7 @@ export const register: Register = on => {
               <Text color={k.color} bold>{`${k.icon} ${pos(selected)}`}</Text>
               <Text bold>{selected.title}</Text>
             </Box>
-            <Text dimColor>{[selected.source && `from ${selected.source}`, selected.links].filter(Boolean).join('  ·  ')}</Text>
+            <Text dimColor>{[selected.origin && `◇ ${selected.origin.session}`, selected.source && `from ${selected.source}`, selected.links].filter(Boolean).join('  ·  ')}</Text>
           </Box>
           {selected.why && section('WHY NOW', <Box paddingLeft={2}><Markdown key={`why-${selected.id}`} text={selected.why} /></Box>)}
           {selected.recommendation && section('RECOMMENDED', <Box paddingLeft={2}><Text>{selected.recommendation}</Text></Box>, k.color)}
@@ -333,7 +437,8 @@ export const register: Register = on => {
       const k = KINDS[item.kind]
       const n = pos(item)
       const rec = optionsOf(item).find(o => o.recommended)
-      const hint = item.answer ? (item.note ? `✎ ${item.note}` : `✓ ${item.answer}`) : item.links ?? (rec && `★ ${rec.label}`)
+      const own = item.answer ? (item.note ? `✎ ${item.note}` : `✓ ${item.answer}`) : item.links ?? (rec && `★ ${rec.label}`)
+      const hint = item.origin ? [`◇ ${item.origin.session}`, own].filter(Boolean).join('  ·  ') : own
       return (
         <Box key={`row-${item.id}`} flexDirection="column" paddingLeft={1}>
           <Box flexDirection="row" gap={2}>
@@ -358,6 +463,7 @@ export const register: Register = on => {
           <Box flexDirection="column" paddingX={2} paddingY={1} gap={1}>
             <Text bold>Nothing waiting on you</Text>
             <Text dimColor>Decisions, tasks and messages land here as agents report.</Text>
+            {isMaster ? <Text color="claude">{`◇ master · watching ${others.length} other sessions`}</Text> : null}
           </Box>
         )
       const groups: [string, string, Item[]][] = [
@@ -378,6 +484,7 @@ export const register: Register = on => {
           <Box flexDirection="row" gap={2}>
             <Text bold>Needs you</Text>
             <Text dimColor>{summary(list) || 'all answered, waiting for Claude'}</Text>
+            {isMaster ? <Text color="claude">{`◇ master · ${others.length + 1} sessions`}</Text> : null}
           </Box>
           {groups.filter(([, , of]) => of.some(i => shown.has(i.id))).map(([label, color, of]) => (
             <Box key={`sec-${label}`} flexDirection="column" gap={1} marginTop={1}>
@@ -422,7 +529,6 @@ export const register: Register = on => {
     }
 
     const agentsView = () => {
-      const isLive = (a: AgentInfo) => a.status === 'running' || a.status === 'waiting' || a.status === 'pending'
       const live = agents.filter(isLive)
       const done = agents.filter(a => !isLive(a)).slice(-3)
       const pool = [...live, ...done]
@@ -456,12 +562,54 @@ export const register: Register = on => {
       )
     }
 
+    // ── Bottom, master view: the other sessions, then whatever ListAgents reaches ──
+    const peerAgent = (sid: string, ag: AgentSnap, n: number) => {
+      const s = STATUS[ag.status] ?? STATUS.pending
+      const stale = ag.status === 'running' && ag.at != null && now - ag.at > STALE_MS
+      return (
+        <Box key={`pa-${sid}-${n}`} flexDirection="row" gap={2} paddingLeft={4}>
+          <Text color={stale ? 'warning' : s.color}>{stale ? '⏸' : s.icon}</Text>
+          <Box flexGrow={1} flexShrink={1}>
+            <Text wrap="truncate-end">{ag.description}</Text>
+          </Box>
+          {ag.last ? <Box flexShrink={1}><Text dimColor wrap="truncate-end">{`↳ ${ag.last}`}</Text></Box> : null}
+        </Box>
+      )
+    }
+
+    const sessionsView = () => {
+      if (!isMaster) return null
+      return (
+        <Box flexDirection="column" paddingX={2} gap={1} marginTop={1}>
+          {rule('◇ SESSIONS', 'claude', others.length ? `${others.length} local with this mod` : 'no other local session')}
+          {others.map(([sid, s]) => {
+            const waiting = s.items.filter(i => !i.answer).length
+            return (
+              <Box key={`ps-${sid}`} flexDirection="column">
+                <Box flexDirection="row" gap={2} paddingLeft={1}>
+                  <Text bold>{s.name}</Text>
+                  <Text dimColor>{[waiting && `${waiting} waiting on you`, `${s.agents.length} agents`, `seen ${ago(now - s.at)} ago`].filter(Boolean).join('  ·  ')}</Text>
+                </Box>
+                {s.agents.map((a, n) => peerAgent(sid, a, n))}
+              </Box>
+            )
+          })}
+          {far.length ? (
+            <Box paddingLeft={1}>
+              <Text dimColor wrap="wrap">{`Reachable: ${far.map(r => [r.name, r.kind, r.status].filter(Boolean).join(' · ')).join('   ')}`}</Text>
+            </Box>
+          ) : null}
+        </Box>
+      )
+    }
+
     return (
       <Box flexDirection="column">
         <Box flexDirection="column" height={topRows} overflow="hidden">
           {selected ? detail(selected) : listView()}
         </Box>
         {agentsView()}
+        {sessionsView()}
         {contextView(await read($, meter))}
       </Box>
     )
