@@ -77,7 +77,7 @@ for (const surface of ['terminal', 'desktop'] as const) {
     const store: Record<string, unknown> = {
       // a session still on the old single key: migrated, then kept as ended
       sessions: { old: { at: 1, items: [{ id: '1', kind: 'later', title: 'old one' }] } },
-      'session:s2': { at: Date.now(), name: 'eagle-eye', items: [REMOTE], agents: [{ description: 'Write tests', status: 'running', last: 'Bash bun test', at: Date.now() }] },
+      'session:s2': { at: Date.now(), name: 'web-app', items: [REMOTE], agents: [{ description: 'Write tests', status: 'running', last: 'Bash bun test', at: Date.now() }] },
       'session:s3': { at: Date.now() - 5 * 60_000, name: 'gone', items: [REMOTE], agents: [] },
     }
     const sends: { to: unknown; text: string }[] = []
@@ -115,7 +115,7 @@ for (const surface of ['terminal', 'desktop'] as const) {
     expect(store['master:s1']).toBe(true)
     // the live session's card shows, numbered first (decide), with where it came from; the stale one does not
     expect(await ui.find({ text: 'Ship the pricing page?' })).toBeDefined()
-    expect(await ui.find({ text: /◇ eagle-eye/ })).toBeDefined()
+    expect(await ui.find({ text: /◇ web-app/ })).toBeDefined()
     expect(await ui.find({ text: 'gone' })).toBeUndefined()
     expect(await ui.find({ text: 'Write tests' })).toBeDefined()
     expect(await ui.find({ text: /fix-ci · cloud · running/ })).toBeDefined()
