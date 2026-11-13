@@ -162,5 +162,6 @@ test('narrow pane keeps labels whole', async ($, on) => {
   expect(label).toBeDefined()
   expect(await ui.find({ text: 'none yet' })).toBeDefined()
   expect(await ui.find({ text: '▤ CONTEXT' })).toBeDefined()
+  expect(await ui.find({ text: '0% · compacts at 967k' })).toBeDefined()
   expect(await ui.find({ text: 'System tools 2%' })).toBeDefined()
 })

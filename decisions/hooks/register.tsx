@@ -453,24 +453,29 @@ export const register: Register = on => {
     // A section header: label, count, then a rule to the edge.
     // The label never shrinks (no more "CONT / EXT"); the note truncates, and on a narrow pane
     // it moves under the label so it never wraps word by word.
+    // The rule is only as long as the room left after label and note: a full-width rule made
+    // flexbox shrink the note to "compac…" even with space to spare.
     const rule = (label: string, color: string, note?: string) => {
+      const room = cols - padX * 2
+      const stacked = !!note && (narrow || label.length + note.length + 8 > room)
+      const used = label.length + 1 + (note && !stacked ? note.length + 2 : 0) + 2
       const line = (
-        <Box flexGrow={1} flexShrink={1} minWidth={3}>
-          <Text dimColor wrap="truncate-end">{'─'.repeat(Math.max(10, cols))}</Text>
+        <Box flexGrow={1} flexShrink={1}>
+          <Text dimColor wrap="truncate-end">{'─'.repeat(Math.max(3, room - used))}</Text>
         </Box>
       )
       const head = <Box flexShrink={0}><Text color={color} bold>{label}</Text></Box>
-      if (narrow && note)
+      if (stacked)
         return (
           <Box flexDirection="column">
-            <Box flexDirection="row" gap={1}>{head}{line}</Box>
+            <Box flexDirection="row" gap={2}>{head}{line}</Box>
             <Text dimColor wrap="truncate-end">{note}</Text>
           </Box>
         )
       return (
         <Box flexDirection="row" gap={2}>
           {head}
-          {note ? <Box flexShrink={1}><Text dimColor wrap="truncate-end">{note}</Text></Box> : null}
+          {note ? <Box flexShrink={0}><Text dimColor>{note}</Text></Box> : null}
           {line}
         </Box>
       )
