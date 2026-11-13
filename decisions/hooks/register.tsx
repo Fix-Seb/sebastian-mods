@@ -156,7 +156,10 @@ async function refresh($: any) {
 }
 
 // What the master sends back, and the owner reads: "[item 3] Title → Choice" or "[item 3] Title — comment: …".
-const ANSWER = /\[item (\d+)\] .*?(?: — comment: (.+)| → (.+))$/m
+const ANSWER = /\[item (\d+)\] .*?(?: — comment: ([\s\S]+)| → (.+))$/
+
+// Comment drafts by card id: survive redraws, Back and Cancel; module-level so typing never redraws.
+const drafts = new Map<string, string>()
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
@@ -339,9 +342,15 @@ export const register: Register = on => {
     await read($, tick)
     const agents = await $.agent.list()
     const now = Date.now()
-    const rows = e.viewport?.rows ?? 48
-    const cols = (e.props as { bodyColumns?: number }).bodyColumns ?? 60
-    const topRows = Math.max(12, Math.floor(rows * 0.64))
+    const props = e.props as { bodyColumns?: number; scroll?: { bodyRows?: number } }
+    // The pane's own room, not the whole terminal: a docked pane loses the tab and close rows.
+    const rows = props.scroll?.bodyRows ?? e.viewport?.rows ?? 48
+    const cols = props.bodyColumns ?? 60
+    // Responsive steps: narrow drops padding, stats and side notes; tall gives the list more room.
+    const narrow = cols < 48
+    const wide = cols >= 80
+    const padX = narrow ? 1 : 2
+    const topRows = Math.max(10, Math.floor(rows * (rows >= 40 ? 0.7 : 0.6)))
     const pos = (item: Item) => list.indexOf(item) + 1
 
     const answer = async (item: Item, choice: string, note?: string) => {
@@ -365,51 +374,71 @@ export const register: Register = on => {
     }
 
     const section = (label: string, body: unknown, color = 'subtle') => (
-      <Box flexDirection="column" gap={1}>
+      <Box flexDirection="column">
         <Text color={color} bold>{label}</Text>
-        {body}
+        <Box paddingLeft={narrow ? 1 : 2} marginTop={narrow ? 0 : 1}>{body}</Box>
       </Box>
     )
+    // A marker column and a text column: wrapped lines stay indented under the text, not under the marker.
+    const hang = (mark: string, body: unknown, markColor?: string, k?: string) => (
+      <Box key={k} flexDirection="row">
+        <Box flexShrink={0} width={2}><Text color={markColor}>{mark}</Text></Box>
+        <Box flexGrow={1} flexShrink={1} flexDirection="column">{body}</Box>
+      </Box>
+    )
+    // Field height follows the pane: more lines when there is room.
+    const inputRows = rows >= 40 ? 5 : rows >= 24 ? 4 : 3
 
     // ── Top: detail view ────────────────────────────────────────
     const detail = (selected: Item) => {
       const k = KINDS[selected.kind]
       const opts = optionsOf(selected)
       const buttons = opts.length ? opts : selected.kind === 'decide' ? [] : [{ label: 'Done', recommended: true }]
+      const meta = [selected.origin && `◇ ${selected.origin.session}`, selected.source && `from ${selected.source}`, selected.links].filter(Boolean).join('  ·  ')
       return (
-        <Box flexDirection="column" paddingX={3} paddingY={2} gap={2}>
+        <Box flexDirection="column" paddingX={narrow ? 1 : wide ? 3 : 2} paddingY={1} gap={narrow ? 1 : 2}>
           <Button key="back" label="‹ Back" plain hotkey="b" onPress={go(null)} />
           <Box flexDirection="column">
-            <Box flexDirection="row" gap={2}>
-              <Text color={k.color} bold>{`${k.icon} ${pos(selected)}`}</Text>
-              <Text bold>{selected.title}</Text>
+            <Box flexDirection="row" gap={1}>
+              <Box flexShrink={0}><Text color={k.color} bold>{`${k.icon} ${pos(selected)}`}</Text></Box>
+              <Box flexGrow={1} flexShrink={1}><Text bold wrap="wrap">{selected.title}</Text></Box>
             </Box>
-            <Text dimColor>{[selected.origin && `◇ ${selected.origin.session}`, selected.source && `from ${selected.source}`, selected.links].filter(Boolean).join('  ·  ')}</Text>
+            {meta ? <Text dimColor wrap="wrap">{meta}</Text> : null}
           </Box>
-          {selected.why && section('WHY NOW', <Box paddingLeft={2}><Markdown key={`why-${selected.id}`} text={selected.why} /></Box>)}
-          {selected.recommendation && section('RECOMMENDED', <Box paddingLeft={2}><Text>{selected.recommendation}</Text></Box>, k.color)}
+          {selected.why && section('WHY NOW', <Markdown key={`why-${selected.id}`} text={selected.why} />)}
+          {selected.recommendation && section('RECOMMENDED', <Text wrap="wrap">{selected.recommendation}</Text>, k.color)}
           {opts.length > 0 && selected.kind === 'decide' &&
             section(
               'OPTIONS',
               <Box flexDirection="column" gap={1}>
-                {opts.map(o => (
-                  <Box flexDirection="column" paddingLeft={2}>
-                    <Text bold={o.recommended} color={o.recommended ? k.color : undefined}>{`${o.recommended ? '★' : ' '} ${o.label}`}</Text>
-                    {o.effect && <Text dimColor>{`   ${o.effect}`}</Text>}
-                  </Box>
-                ))}
+                {opts.map((o, n) =>
+                  hang(o.recommended ? '★' : '·', (
+                    <>
+                      <Text bold={o.recommended} color={o.recommended ? k.color : undefined} wrap="wrap">{o.label}</Text>
+                      {o.effect ? <Text dimColor wrap="wrap">{o.effect}</Text> : null}
+                    </>
+                  ), o.recommended ? k.color : 'subtle', `o-${n}`),
+                )}
               </Box>,
             )}
-          {selected.steps && section(selected.kind === 'send' ? 'MESSAGE' : 'STEPS', <Box paddingLeft={2}><Markdown key={`md-${selected.id}`} text={selected.steps} /></Box>)}
-          {selected.next && section('AFTER YOU ANSWER', <Box paddingLeft={2}><Text>{selected.next}</Text></Box>)}
+          {selected.steps && section(selected.kind === 'send' ? 'MESSAGE' : 'STEPS', <Markdown key={`md-${selected.id}`} text={selected.steps} />)}
+          {selected.next && section('AFTER YOU ANSWER', <Text wrap="wrap">{selected.next}</Text>)}
           {selected.answer && (
-            <Text color="success">{selected.note ? `✎ You wrote: ${selected.note}` : `✓ You chose: ${selected.answer}`} · waiting for Claude</Text>
+            <Text color="success" wrap="wrap">{selected.note ? `✎ You wrote: ${selected.note}` : `✓ You chose: ${selected.answer}`} · waiting for Claude</Text>
           )}
           {writing === selected.id && (
-            <Input key={`in-${selected.id}`} label="Comment" placeholder="Write to Claude about this item, Enter sends…" submitLabel="Send" autoFocus
-              onSubmit={(v: string) => (v.trim() ? answer(selected, '', v.trim()) : update($, commenting, () => null))} />
+            <Box flexDirection="column">
+              <Text dimColor>Comment · Enter sends</Text>
+              <Input key={`in-${selected.id}`} placeholder="Write to Claude about this item…" submitLabel="Send" autoFocus
+                rows={inputRows} value={drafts.get(selected.id)}
+                onInput={(v: string) => void drafts.set(selected.id, v)}
+                onSubmit={(v: string) => {
+                  drafts.delete(selected.id)
+                  return v.trim() ? answer(selected, '', v.trim()) : update($, commenting, () => null)
+                }} />
+            </Box>
           )}
-          <Box flexDirection="row" flexWrap="wrap" gap={3} marginTop={1}>
+          <Box flexDirection="row" flexWrap="wrap" columnGap={narrow ? 2 : 3} rowGap={1}>
             {!selected.answer && buttons.map((o, n) => (
               <Button key={`opt-${selected.id}-${n}`} label={o.label} variant={o.recommended ? 'primary' : 'secondary'} onPress={() => answer(selected, o.label)} />
             ))}
@@ -422,15 +451,30 @@ export const register: Register = on => {
 
     // ── Top: list view ──────────────────────────────────────────
     // A section header: label, count, then a rule to the edge.
-    const rule = (label: string, color: string, note?: string) => (
-      <Box flexDirection="row" gap={2}>
-        <Text color={color} bold>{label}</Text>
-        {note ? <Text dimColor>{note}</Text> : null}
-        <Box flexGrow={1} flexShrink={1}>
+    // The label never shrinks (no more "CONT / EXT"); the note truncates, and on a narrow pane
+    // it moves under the label so it never wraps word by word.
+    const rule = (label: string, color: string, note?: string) => {
+      const line = (
+        <Box flexGrow={1} flexShrink={1} minWidth={3}>
           <Text dimColor wrap="truncate-end">{'─'.repeat(Math.max(10, cols))}</Text>
         </Box>
-      </Box>
-    )
+      )
+      const head = <Box flexShrink={0}><Text color={color} bold>{label}</Text></Box>
+      if (narrow && note)
+        return (
+          <Box flexDirection="column">
+            <Box flexDirection="row" gap={1}>{head}{line}</Box>
+            <Text dimColor wrap="truncate-end">{note}</Text>
+          </Box>
+        )
+      return (
+        <Box flexDirection="row" gap={2}>
+          {head}
+          {note ? <Box flexShrink={1}><Text dimColor wrap="truncate-end">{note}</Text></Box> : null}
+          {line}
+        </Box>
+      )
+    }
 
     // One line per card, its hint under it; single lines never mis-wrap.
     const row = (item: Item) => {
@@ -442,11 +486,13 @@ export const register: Register = on => {
       return (
         <Box key={`row-${item.id}`} flexDirection="column" paddingLeft={1}>
           <Box flexDirection="row" gap={2}>
-            <Text color={item.answer ? 'subtle' : k.color} bold>{String(n).padStart(2)}</Text>
+            <Box flexShrink={0}><Text color={item.answer ? 'subtle' : k.color} bold>{String(n).padStart(2)}</Text></Box>
             <Box flexGrow={1} flexShrink={1}>
               <Text bold={!item.answer} dimColor={!!item.answer} wrap="truncate-end">{item.title}</Text>
             </Box>
-            <Button key={`open-${item.id}`} label="Open ›" plain hotkey={n <= 9 ? String(n) : undefined} onPress={go(item.id)} />
+            <Box flexShrink={0}>
+              <Button key={`open-${item.id}`} label={narrow ? '›' : 'Open ›'} plain hotkey={n <= 9 ? String(n) : undefined} onPress={go(item.id)} />
+            </Box>
           </Box>
           {hint ? (
             <Box paddingLeft={4}>
@@ -460,7 +506,7 @@ export const register: Register = on => {
     const listView = () => {
       if (list.length === 0)
         return (
-          <Box flexDirection="column" paddingX={2} paddingY={1} gap={1}>
+          <Box flexDirection="column" paddingX={padX} paddingY={1} gap={1}>
             <Text bold>Nothing waiting on you</Text>
             <Text dimColor>Decisions, tasks and messages land here as agents report.</Text>
             {isMaster ? <Text color="claude">{`◇ master · watching ${others.length} other sessions`}</Text> : null}
@@ -480,11 +526,11 @@ export const register: Register = on => {
       }
       const hidden = list.length - shown.size
       return (
-        <Box flexDirection="column" paddingX={2} paddingTop={1} gap={1}>
+        <Box flexDirection="column" paddingX={padX} paddingTop={1} gap={1}>
           <Box flexDirection="row" gap={2}>
-            <Text bold>Needs you</Text>
-            <Text dimColor>{summary(list) || 'all answered, waiting for Claude'}</Text>
-            {isMaster ? <Text color="claude">{`◇ master · ${others.length + 1} sessions`}</Text> : null}
+            <Box flexShrink={0}><Text bold>Needs you</Text></Box>
+            <Box flexGrow={1} flexShrink={1}><Text dimColor wrap="truncate-end">{summary(list) || 'all answered, waiting for Claude'}</Text></Box>
+            {isMaster ? <Box flexShrink={0}><Text color="claude">{narrow ? `◇ ${others.length + 1}` : `◇ master · ${others.length + 1} sessions`}</Text></Box> : null}
           </Box>
           {groups.filter(([, , of]) => of.some(i => shown.has(i.id))).map(([label, color, of]) => (
             <Box key={`sec-${label}`} flexDirection="column" gap={1} marginTop={1}>
@@ -509,19 +555,19 @@ export const register: Register = on => {
       return (
         <Box key={`ag-${ag.id}`} flexDirection="column" paddingLeft={1 + depth * 3}>
           <Box flexDirection="row" gap={2}>
-            <Text color={stale ? 'warning' : s.color}>{stale ? '⏸' : s.icon}</Text>
+            <Box flexShrink={0}><Text color={stale ? 'warning' : s.color}>{stale ? '⏸' : s.icon}</Text></Box>
             <Box flexGrow={1} flexShrink={1}>
               <Text bold={live} dimColor={!live} wrap="truncate-end">{ag.description || ag.name || ag.type}</Text>
             </Box>
-            {a && live ? <Box flexShrink={0}><Text color={s.color}>{spark(a, now)}</Text></Box> : null}
-            {!live && stats ? <Box flexShrink={0}><Text dimColor>{stats}</Text></Box> : null}
+            {a && live && !narrow ? <Box flexShrink={0}><Text color={s.color}>{spark(a, now)}</Text></Box> : null}
+            {!live && stats && !narrow ? <Box flexShrink={0}><Text dimColor>{stats}</Text></Box> : null}
           </Box>
           {line2 ? (
             <Box flexDirection="row" gap={2} paddingLeft={3}>
               <Box flexGrow={1} flexShrink={1}>
                 <Text color={stale ? 'warning' : undefined} dimColor={!stale} wrap="truncate-end">{line2}</Text>
               </Box>
-              <Box flexShrink={0}><Text dimColor>{stats}</Text></Box>
+              {wide ? <Box flexShrink={0}><Text dimColor>{stats}</Text></Box> : null}
             </Box>
           ) : null}
         </Box>
@@ -555,9 +601,9 @@ export const register: Register = on => {
         agents.length - live.length && `${agents.length - live.length} finished`,
       ].filter(Boolean).join('  ·  ')
       return (
-        <Box flexDirection="column" paddingX={2} gap={1} marginTop={1}>
+        <Box flexDirection="column" paddingX={padX} gap={1} marginTop={1}>
           {rule('⚙ AGENTS', 'claude', agents.length ? head : 'none yet')}
-          <Box flexDirection="column" gap={1}>{tree.map(([a, d]) => agentRow(a, d))}</Box>
+          {tree.length ? <Box flexDirection="column" gap={narrow ? 0 : 1}>{tree.map(([a, d]) => agentRow(a, d))}</Box> : null}
         </Box>
       )
     }
@@ -567,12 +613,12 @@ export const register: Register = on => {
       const s = STATUS[ag.status] ?? STATUS.pending
       const stale = ag.status === 'running' && ag.at != null && now - ag.at > STALE_MS
       return (
-        <Box key={`pa-${sid}-${n}`} flexDirection="row" gap={2} paddingLeft={4}>
-          <Text color={stale ? 'warning' : s.color}>{stale ? '⏸' : s.icon}</Text>
+        <Box key={`pa-${sid}-${n}`} flexDirection="row" gap={2} paddingLeft={narrow ? 2 : 4}>
+          <Box flexShrink={0}><Text color={stale ? 'warning' : s.color}>{stale ? '⏸' : s.icon}</Text></Box>
           <Box flexGrow={1} flexShrink={1}>
             <Text wrap="truncate-end">{ag.description}</Text>
           </Box>
-          {ag.last ? <Box flexShrink={1}><Text dimColor wrap="truncate-end">{`↳ ${ag.last}`}</Text></Box> : null}
+          {ag.last && !narrow ? <Box flexShrink={1}><Text dimColor wrap="truncate-end">{`↳ ${ag.last}`}</Text></Box> : null}
         </Box>
       )
     }
@@ -580,33 +626,39 @@ export const register: Register = on => {
     const sessionsView = () => {
       if (!isMaster) return null
       return (
-        <Box flexDirection="column" paddingX={2} gap={1} marginTop={1}>
+        <Box flexDirection="column" paddingX={padX} gap={1} marginTop={1}>
           {rule('◇ SESSIONS', 'claude', others.length ? `${others.length} local with this mod` : 'no other local session')}
           {others.map(([sid, s]) => {
             const waiting = s.items.filter(i => !i.answer).length
             return (
               <Box key={`ps-${sid}`} flexDirection="column">
                 <Box flexDirection="row" gap={2} paddingLeft={1}>
-                  <Text bold>{s.name}</Text>
-                  <Text dimColor>{[waiting && `${waiting} waiting on you`, `${s.agents.length} agents`, `seen ${ago(now - s.at)} ago`].filter(Boolean).join('  ·  ')}</Text>
+                  <Box flexShrink={0}><Text bold>{s.name}</Text></Box>
+                  <Box flexGrow={1} flexShrink={1}>
+                    <Text dimColor wrap="truncate-end">{[waiting && `${waiting} waiting`, `${s.agents.length} agents`, `seen ${ago(now - s.at)} ago`].filter(Boolean).join('  ·  ')}</Text>
+                  </Box>
                 </Box>
                 {s.agents.map((a, n) => peerAgent(sid, a, n))}
               </Box>
             )
           })}
           {far.length ? (
-            <Box paddingLeft={1}>
-              <Text dimColor wrap="wrap">{`Reachable: ${far.map(r => [r.name, r.kind, r.status].filter(Boolean).join(' · ')).join('   ')}`}</Text>
+            <Box flexDirection="row" flexWrap="wrap" columnGap={3} paddingLeft={1}>
+              <Text dimColor>Reachable:</Text>
+              {far.map((r, n) => <Text key={`far-${n}`} dimColor wrap="truncate-end">{[r.name, r.kind, r.status].filter(Boolean).join(' · ')}</Text>)}
             </Box>
           ) : null}
         </Box>
       )
     }
 
+    // An open card gets the whole pane, never clipped: the comment field and buttons
+    // were cut off at the bottom of a fixed-height box. The pane scrolls if it is longer.
+    if (selected) return <Box flexDirection="column">{detail(selected)}</Box>
     return (
       <Box flexDirection="column">
         <Box flexDirection="column" height={topRows} overflow="hidden">
-          {selected ? detail(selected) : listView()}
+          {listView()}
         </Box>
         {agentsView()}
         {sessionsView()}
@@ -617,10 +669,11 @@ export const register: Register = on => {
     function contextView(m: Meter | null) {
       if (!m?.parts.length) return null
       return (
-        <Box flexDirection="column" paddingX={2} gap={1} marginTop={1}>
-          {rule('▤ CONTEXT', heat(m.pct, 60, 80), `${m.pct}% used${m.compactAt ? ` · compacts at ${k(m.compactAt)}` : ''}`)}
-          <Box paddingLeft={1}>
-            <Text dimColor wrap="wrap">{m.parts.map(p => `${p.name} ${p.pct}%`).join('  ·  ')}</Text>
+        <Box flexDirection="column" paddingX={padX} gap={1} marginTop={1}>
+          {rule('▤ CONTEXT', heat(m.pct, 60, 80), `${m.pct}%${m.compactAt ? ` · compacts at ${k(m.compactAt)}` : ''}`)}
+          {/* One Text per part, wrapping as whole chips: no line starting with a stray "·". */}
+          <Box flexDirection="row" flexWrap="wrap" columnGap={3} paddingLeft={1}>
+            {m.parts.map(p => <Text key={`cx-${p.name}`} dimColor>{`${p.name} ${p.pct}%`}</Text>)}
           </Box>
         </Box>
       )

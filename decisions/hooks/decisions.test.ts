@@ -52,7 +52,8 @@ for (const surface of ['terminal', 'desktop'] as const) {
     expect(await ui.find({ text: '★ Remove' })).toBeDefined()
     expect(await ui.find({ text: 'Fix dedup' })).toBeDefined()
     expect(await ui.find({ text: /Edit dedup\.ts/ })).toBeDefined()
-    expect(await ui.find({ text: /Messages 45%  ·  MCP tools 12%/ })).toBeDefined()
+    expect(await ui.find({ text: 'Messages 45%' })).toBeDefined()
+    expect(await ui.find({ text: 'MCP tools 12%' })).toBeDefined()
 
     // decide sorts first: it is number 1, shown with the agent as source
     await ui.press({ key: 'open-2' })
@@ -62,8 +63,15 @@ for (const surface of ['terminal', 'desktop'] as const) {
 
     await ui.press({ key: 'open-1' })
     await ui.press({ key: 'c-1' })
-    await ui.input({ key: 'in-1', text: 'founder is Andrea' })
-    expect(sent.at(-1)).toBe('[item 1] Oxeia repoint — comment: founder is Andrea')
+    // the comment field is several lines tall, and a draft survives Cancel
+    const field = await ui.find({ key: 'in-1' }) as any
+    expect(field.props.rows).toBeGreaterThan(1)
+    await ui.input({ key: 'in-1', text: 'half a thought', kind: 'change' })
+    await ui.press({ key: 'c-1' })
+    await ui.press({ key: 'c-1' })
+    expect(((await ui.find({ key: 'in-1' })) as any).props.value).toBe('half a thought')
+    await ui.input({ key: 'in-1', text: 'founder is Andrea\nand the org id changed' })
+    expect(sent.at(-1)).toBe('[item 1] Oxeia repoint — comment: founder is Andrea\nand the org id changed')
 
     await call({ action: 'resolve', id: '2' })
     expect(await ui.find({ text: 'Nudge in the decline dialog?' })).toBeUndefined()
@@ -135,3 +143,24 @@ for (const surface of ['terminal', 'desktop'] as const) {
     expect((store['session:s1'] as any).ended).toBe(true)
   })
 }
+
+test('narrow pane keeps labels whole', async ($, on) => {
+  on('session.start', async (_$, e) => e as never)
+  on('session.measure', async (_$, e) => e as never)
+  on('session.usage' as never, (async () => ({ value: { startedAt: 0, context: { window: 1000000, percent: 0, tokens: 1000, breakdown: { rawMaxTokens: 1000000, autoCompactThreshold: 967000, categories: [{ name: 'System tools', tokens: 20000, isDeferred: false }, { name: 'Skills', tokens: 10000, isDeferred: false }] } }, rateLimits: [] } })) as never)
+  for (const op of ['command.register', 'tool.register', 'ui.open', 'ui.toast', 'ui.status', 'clock.every', 'store.set'] as const)
+    on(op as never, (async () => ({ value: undefined })) as never)
+  on('session.id' as never, (async () => ({ value: 's1' })) as never)
+  on('session.root' as never, (async () => ({ value: '/x/p' })) as never)
+  on('agent.list' as never, (async () => ({ value: [] })) as never)
+  on('store.get' as never, (async () => ({ value: undefined })) as never)
+  on('store.keys' as never, (async () => ({ value: [] })) as never)
+  await $.session.start({ cwd: '/' } as never)
+  const ui = await $.ui.mount({ plugin: 'decisions', surface: 'terminal', component: 'Pane', requestId: 'decisions', props: { ...PANE, bodyColumns: 36 }, viewport: { columns: 36, rows: 40 } } as never)
+  // the section label sits in a box that never shrinks, the note on its own line
+  const label = await ui.find({ text: '⚙ AGENTS' })
+  expect(label).toBeDefined()
+  expect(await ui.find({ text: 'none yet' })).toBeDefined()
+  expect(await ui.find({ text: '▤ CONTEXT' })).toBeDefined()
+  expect(await ui.find({ text: 'System tools 2%' })).toBeDefined()
+})
