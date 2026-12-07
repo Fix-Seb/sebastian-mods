@@ -112,6 +112,7 @@ async function save($: any, extra?: Partial<Snapshot>) {
   })
   const snap: Snapshot = { at: Date.now(), name: base(await $.session.root()) ?? sid.slice(0, 8), items: await read($, items), agents, ...extra }
   await $.store.set(`session:${sid}`, snap)
+  await publish($, snap.ended === true)
 }
 
 // The old single `sessions` key becomes one key per session; then the 20 newest are kept.
@@ -160,6 +161,94 @@ const ANSWER = /\[item (\d+)\] .*?(?: — comment: ([\s\S]+)| → (.+))$/
 
 // Comment drafts by card id: survive redraws, Back and Cancel; module-level so typing never redraws.
 const drafts = new Map<string, string>()
+
+/** Marks a card of this session answered and hands the answer to the model: the pane's and Herdr's path. */
+async function deliver($: any, item: Item, choice: string, note?: string) {
+  const msg = note ? `[item ${item.id}] ${item.title} — comment: ${note}` : `[item ${item.id}] ${item.title} → ${choice}`
+  await update($, items, l => l.map(i => (i.id === item.id ? { ...i, answer: note ? i.answer ?? 'comment' : choice, note } : i)))
+  await save($)
+  await $.prompt.submit({ text: msg, asUser: true })
+}
+
+// ── Herdr bridge (from Paolo Caesar's radar) ─────────────────
+// Inside Herdr (HC_TERMINAL_ID set) each session publishes its cards, agents and
+// context to ~/.config/herdr-app/radar-bridge/sessions/<id>.json for the Herdr
+// Radar panel, and reads the answers that panel writes to inbox/<id>.json.
+// Without HC_TERMINAL_ID nothing here runs.
+type InboxEntry = { n: number; id: string; choice?: string; note?: string }
+
+let bridgeRoot: string | null | undefined
+async function bridge($: any): Promise<string | null> {
+  if (bridgeRoot !== undefined) return bridgeRoot
+  // A host without env access counts as "not in Herdr".
+  const terminal = await $.env.get('HC_TERMINAL_ID').catch(() => undefined)
+  const home = await $.env.get('HOME').catch(() => undefined)
+  bridgeRoot = terminal && home ? `${home}/.config/herdr-app/radar-bridge` : null
+  return bridgeRoot
+}
+
+async function publish($: any, isEnded = false) {
+  const root = await bridge($)
+  if (!root) return
+  const sid = await $.session.id()
+  const now = Date.now()
+  const acts = await read($, activity)
+  const cur = Math.floor(now / BUCKET_MS)
+  const all: AgentInfo[] = await $.agent.list()
+  const shown = [...all.filter(isLive), ...all.filter(a => !isLive(a)).slice(-3)]
+  const agents = shown.map(a => {
+    const act = acts[a.id]
+    return {
+      id: a.id,
+      name: a.description || a.name || a.type,
+      status: a.status,
+      ...(a.model ? { model: a.model.replace(/^claude-/, '').split('-')[0] } : {}),
+      ...(a.parentId ? { parentId: a.parentId } : {}),
+      ...(act ? { last: act.last, quietMs: now - act.at } : {}),
+      ageMs: now - (act?.first ?? a.startTime),
+      calls: act?.calls ?? 0,
+      spark: Array.from({ length: BUCKETS }, (_, n) => act?.hits.filter(h => h === cur - BUCKETS + 1 + n).length ?? 0),
+    }
+  })
+  const snapshot = {
+    v: 1,
+    sid,
+    name: base(await $.session.root()) ?? sid.slice(0, 8),
+    terminal: await $.env.get('HC_TERMINAL_ID'),
+    at: now,
+    ...(isEnded ? { ended: true } : {}),
+    items: ordered(await read($, items)),
+    agents,
+    meter: await read($, meter),
+  }
+  await $.fs.write(`${root}/sessions/${sid}.json`, JSON.stringify(snapshot)).catch(() => undefined)
+}
+
+let inboxSeen: number | undefined
+async function pollInbox($: any) {
+  const root = await bridge($)
+  if (!root) return
+  const sid = await $.session.id()
+  const path = `${root}/inbox/${sid}.json`
+  if (!(await $.fs.exists(path).catch(() => false))) return
+  let entries: InboxEntry[]
+  try {
+    entries = JSON.parse(await $.fs.read(path)) as InboxEntry[]
+  } catch {
+    return // mid-write; the next poll reads it whole
+  }
+  if (inboxSeen === undefined) inboxSeen = ((await $.store.get(`inbox:${sid}`)) as number | undefined) ?? 0
+  const fresh = entries.filter(x => x.n > (inboxSeen ?? 0)).sort((x, y) => x.n - y.n)
+  if (!fresh.length) return
+  inboxSeen = fresh[fresh.length - 1]!.n
+  await $.store.set(`inbox:${sid}`, inboxSeen)
+  for (const x of fresh) {
+    const item = (await read($, items)).find(i => i.id === x.id)
+    if (!item || (item.answer && !x.note)) continue // a choice counts once; comments, as in the pane, any time
+    await update($, open, o => (o === x.id ? null : o))
+    await deliver($, item, x.choice ?? '', x.note)
+  }
+}
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
@@ -217,6 +306,11 @@ export const register: Register = on => {
     // Heartbeat: publish this session for any master, and as master read the others.
     $.clock.every(BEAT_MS, () => void save($).then(() => refresh($)))
     void refresh($)
+    // Herdr panel only: ages and sparklines move every 3 s, answers arrive within 1.5 s.
+    if (await bridge($)) {
+      $.clock.every(3_000, () => void publish($))
+      $.clock.every(1_500, () => void pollInbox($))
+    }
     void $.ui.open({ id: PANE, title: TITLE })
     await measure($)
     return next(e)
@@ -364,9 +458,7 @@ export const register: Register = on => {
         await update($, sent, all => ({ ...all, [item.id]: { answer: note ? item.answer ?? 'comment' : choice, ...(note ? { note } : {}) } }))
         return
       }
-      await update($, items, l => l.map(i => (i.id === item.id ? { ...i, answer: note ? i.answer ?? 'comment' : choice, note } : i)))
-      await save($)
-      await $.prompt.submit({ text: msg, asUser: true })
+      await deliver($, item, choice, note)
     }
     const go = (id: string | null) => async () => {
       await update($, commenting, () => null)
@@ -716,6 +808,7 @@ async function measure($: any) {
     usd: u.cost?.usd,
     turnsLeft,
     compactAt,
+    ...(compactAt && b?.rawMaxTokens ? { compactPct: Math.round((compactAt / b.rawMaxTokens) * 100) } : {}),
     parts: (b?.categories ?? [])
       .filter((c: { name: string; isDeferred: boolean }) => !c.isDeferred && c.name !== 'Free space' && c.name !== 'Autocompact buffer')
       .sort((x: { tokens: number }, y: { tokens: number }) => y.tokens - x.tokens)

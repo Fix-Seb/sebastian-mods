@@ -1,4 +1,4 @@
-import { test, expect } from 'claude-code/testing'
+import { test, expect, mock } from 'claude-code/testing'
 
 const PANE = { title: 'Needs you', isFocused: true, bodyColumns: 70, placement: 'dock' } as const
 const DECIDE = {
@@ -165,3 +165,49 @@ test('narrow pane keeps labels whole', async ($, on) => {
   expect(await ui.find({ text: '0% · compacts at 967k' })).toBeDefined()
   expect(await ui.find({ text: 'System tools 2%' })).toBeDefined()
 })
+
+// Herdr bridge: silent without HC_TERMINAL_ID; inside Herdr it publishes a snapshot and takes answers from the inbox.
+for (const terminal of [undefined, 'term-7'] as const) {
+  test(`herdr bridge ${terminal ? 'on' : 'off'}`, async ($, on) => {
+    const files: Record<string, string> = {}
+    const prompts: string[] = []
+    const timers: number[] = []
+    const store: Record<string, unknown> = {}
+    on('session.start', async (_$, e) => e as never)
+    on('session.measure', async (_$, e) => e as never)
+    on('prompt.submit', async (_$, e) => { prompts.push(e.text); return { text: e.text } as never })
+    on('session.usage' as never, (async () => ({ value: { startedAt: 0, context: { window: 200000, percent: 10, tokens: 20000, breakdown: { rawMaxTokens: 200000, autoCompactThreshold: 160000, categories: [{ name: 'Messages', tokens: 20000, isDeferred: false }] } }, rateLimits: [] } })) as never)
+    for (const op of ['command.register', 'tool.register', 'ui.open', 'ui.toast', 'ui.status'] as const)
+      on(op as never, (async () => ({ value: undefined })) as never)
+    const clock = terminal ? mock.clock(on) : undefined
+    if (!terminal) on('clock.every' as never, (async (_$: unknown, e: { ms: number }) => { timers.push(e.ms); return { value: undefined } }) as never)
+    on('env.get' as never, (async (_$: unknown, e: { name: string }) => ({ value: e.name === 'HOME' ? '/h' : e.name === 'HC_TERMINAL_ID' ? terminal : undefined })) as never)
+    on('fs.write' as never, (async (_$: unknown, e: { path: string; text: string }) => { files[e.path] = e.text; return { value: undefined } }) as never)
+    on('fs.exists' as never, (async (_$: unknown, e: { path: string }) => ({ value: e.path in files })) as never)
+    on('fs.read' as never, (async (_$: unknown, e: { path: string }) => ({ value: files[e.path] })) as never)
+    on('session.id' as never, (async () => ({ value: 's1' })) as never)
+    on('session.root' as never, (async () => ({ value: '/x/personal' })) as never)
+    on('agent.list' as never, (async () => ({ value: [AGENT] })) as never)
+    on('store.get' as never, (async (_$: unknown, e: { key: string }) => ({ value: store[e.key] })) as never)
+    on('store.set' as never, (async (_$: unknown, e: { key: string; value: unknown }) => { store[e.key] = e.value; return { value: undefined } }) as never)
+    on('store.keys' as never, (async () => ({ value: Object.keys(store) })) as never)
+    await $.session.start({ cwd: '/' } as never)
+    await $.tool.call({ tool: 'mcp__decisions__item', tool_use_id: 'a', action: 'add', ...DECIDE } as never)
+    const snapPath = '/h/.config/herdr-app/radar-bridge/sessions/s1.json'
+    if (!terminal) {
+      expect(Object.keys(files)).toHaveLength(0)
+      expect(timers).toEqual([5_000, 15_000]) // only decisions' own tick and heartbeat
+      return
+    }
+    const snap = JSON.parse(files[snapPath]!)
+    expect(snap).toMatchObject({ v: 1, sid: 's1', name: 'personal', terminal: 'term-7', items: [{ id: '1', kind: 'decide', title: DECIDE.title }] })
+    expect(snap.agents[0]).toMatchObject({ id: 'ag1', name: 'Fix dedup', status: 'running', calls: 0 })
+    expect(snap.agents[0].spark).toHaveLength(10)
+    expect(snap.meter).toMatchObject({ pct: 10, compactPct: 80, parts: [{ name: 'Messages', pct: 10 }] })
+    // an answer the Herdr panel wrote reaches the model as a pane press would, once
+    files['/h/.config/herdr-app/radar-bridge/inbox/s1.json'] = JSON.stringify([{ n: 1, id: '1', choice: 'Remove' }])
+    await clock!.advance(3_000)
+    expect(prompts).toEqual(['[item 1] Nudge in the decline dialog? → Remove'])
+    expect(JSON.parse(files[snapPath]!).items[0].answer).toBe('Remove')
+  })
+}

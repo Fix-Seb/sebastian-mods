@@ -32,6 +32,8 @@ export type Meter = {
   /** Biggest context categories, % of the window. */
   parts: { name: string; pct: number }[]
   compactAt?: number
+  /** Auto-compaction threshold, % of the window (the Herdr panel's marker). */
+  compactPct?: number
 }
 
 /** One agent of a session, as it publishes it for the master view. */
