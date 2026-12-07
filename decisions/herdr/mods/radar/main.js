@@ -3,7 +3,7 @@
 // Each Claude session with the radar mod publishes radar-bridge/sessions/<id>.json;
 // an answer clicked here goes back through radar-bridge/inbox/<id>.json.
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, TextView } from "gpui-base";
+import { v_flex, h_flex, Button, TextareaState, Textarea, TextView } from "gpui-base";
 import { theme, props, appHome, run, exec, checking, watchFolder, writeTextFile, readTextFile, setShared, settings } from "herdr";
 import * as fs from "fs/promises";
 
@@ -11,7 +11,6 @@ const LIVE_MS = 60_000; // a session that has not published for this long is gon
 const FRESH_MS = 6_000; // a card this young wears its "new" glow
 const LEAVE_MS = 420; // a card that went away fades out this long
 const STALE_MS = 3 * 60_000;
-const SPIN = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 const KINDS = {
   decide: { label: "To decide", short: "decide", glyph: "◆", tone: t => t.ansi3 },
@@ -20,6 +19,17 @@ const KINDS = {
   later: { label: "Later", short: "later", glyph: "◷", tone: t => t.dim },
 };
 const ORDER = ["decide", "do", "send", "later"];
+
+// One type scale and one spacing scale; the panel steps between three widths
+// (its layout allows 280-900 px) instead of shrinking text to fit.
+const TYPE = { label: 11, meta: 11.5, body: 12.5, title: 13.5 };
+const MEASURE = 760; // past this a wide panel centres its column instead of stretching every line
+const tier = width => (width < 340 ? "narrow" : width >= 520 ? "wide" : "normal");
+const SPACE = {
+  narrow: { edge: 8, pad: 10, gap: 8, type: { ...TYPE, body: 12, title: 13 } },
+  normal: { edge: 10, pad: 12, gap: 10, type: TYPE },
+  wide: { edge: 14, pad: 16, gap: 12, type: { ...TYPE, body: 13, title: 14 } },
+};
 
 /** A theme colour with an alpha channel: the glass is the theme, thinned. */
 const alpha = (color, amount) =>
@@ -37,11 +47,17 @@ export default class Radar extends View {
     this.leaving = new Map(); // key -> { item, sid, at }
     this.entered = new Set(); // card keys that finished their entrance
     this.sent = new Map(); // key -> answer shown before the session confirms it
+    this.failed = new Set(); // card keys whose answer could not be written
     this.openKey = null;
     this.commenting = null;
-    this.width = 360;
-    this.input = InputState.new({ value: "", placeholder: "Write to Claude about this…" });
+    this.typing = false;
+    this.width = 368;
+    this.input = TextareaState.new({ value: "", placeholder: "Write to Claude about this card…", rows: 2 });
+    this.input.set_auto_grow(2, 8);
     this.input.on("submit", (_e, cx) => this.submitComment(cx));
+    this.input.on("change", (_e, cx) => cx.notify()); // Send enables with the first character
+    this.input.on("focus", (_e, cx) => { this.typing = true; cx.notify(); });
+    this.input.on("blur", (_e, cx) => { this.typing = false; cx.notify(); });
     if (checking()) return;
     cx.spawn(async cx => {
       await exec("mkdir", ["-p", `${this.root}/sessions`, `${this.root}/inbox`]).catch(() => null);
@@ -108,13 +124,14 @@ export default class Radar extends View {
     if (now - youngest < FRESH_MS) cx.timer.after(FRESH_MS - (now - youngest) + 50, cx => cx.notify());
   }
 
-  /** Every card of every live session, numbered in display order. */
+  /** Every card of every live session. `number` is its place in its own session,
+   *  the same number that session's Needs-you pane shows. */
   cards() {
     const all = this.sessions.flatMap(s =>
-      s.items.map(item => {
+      s.items.map((item, n) => {
         const key = `${s.sid}:${item.id}`;
         const sent = this.sent.get(key);
-        return { ...item, ...(sent ? { answer: sent.choice || "comment", note: sent.note } : {}), key, sid: s.sid, session: s.name, terminal: s.terminal };
+        return { ...item, ...(sent ? { answer: sent.choice || "comment", note: sent.note } : {}), key, number: n + 1, sid: s.sid, session: s.name, terminal: s.terminal };
       }),
     );
     return ORDER.flatMap(kind => all.filter(c => c.kind === kind));
@@ -123,6 +140,7 @@ export default class Radar extends View {
   async answer(card, choice, note, cx) {
     const path = `${this.root}/inbox/${card.sid}.json`;
     this.sent.set(card.key, { choice, note });
+    this.failed.delete(card.key);
     this.openKey = null;
     this.commenting = null;
     cx.notify();
@@ -139,6 +157,12 @@ export default class Radar extends View {
         await cx.sleep(40); // someone wrote in between; read again
       }
     }
+    // Never written: put the card back as it was and say so, rather than "waiting for Claude".
+    this.sent.delete(card.key);
+    this.failed.add(card.key);
+    this.openKey = card.key;
+    if (note) { this.commenting = card.key; this.input.set_value(note); }
+    cx.notify();
   }
 
   submitComment(cx) {
@@ -149,25 +173,40 @@ export default class Radar extends View {
     this.answer(card, "", text, cx);
   }
 
+  startComment(card, cx) {
+    this.commenting = card.key;
+    this.input.set_value("");
+    this.input.focus();
+    cx.notify();
+  }
+
+  cancelComment(cx) {
+    this.commenting = null;
+    this.input.set_value("");
+    this.input.blur();
+    cx.notify();
+  }
+
   // ── pieces ────────────────────────────────────────────────
   pill(t, id, text, tone) {
     return div().id(id).flex_none().px(8).h(20).flex().items_center().rounded(10)
       .bg(alpha(tone, 0.16)).border_1().border_color(alpha(tone, 0.32))
-      .text_size(11).font_semibold().text_color(tone).child(text);
+      .text_size(TYPE.label).font_semibold().text_color(tone).child(text);
   }
 
   sectionHead(t, id, label, tone, note) {
-    return h_flex().id(id).gap(8).items_center().mt(6).mb(2).px(2)
-      .child(div().text_size(10.5).font_semibold().text_color(tone).child(label.toUpperCase()))
-      .when(Boolean(note), el => el.child(div().text_size(10.5).text_color(t.dim).child(note)))
-      .child(div().flex_1().h(1).bg(alpha(tone, 0.22)));
+    return h_flex().id(id).gap(8).items_center().mt(8).px(2).min_w(0)
+      .child(div().flex_none().text_size(TYPE.label).font_semibold().text_color(tone).child(label.toUpperCase()))
+      .when(Boolean(note), el => el.child(div().flex_shrink(1).min_w(0).truncate().text_size(TYPE.label).text_color(t.muted).child(note)))
+      .child(div().flex_1().min_w(12).h(1).bg(alpha(tone, 0.22)));
   }
 
-  glass(t, id) {
-    return v_flex().id(id).rounded(12).bg(alpha(t.raised, 0.62)).border_1().border_color(alpha(t.foreground, 0.08)).shadow_sm();
+  /** The one surface every card and list sits on: a border, no shadow on top of it. */
+  surface(t, id) {
+    return v_flex().id(id).rounded(12).bg(alpha(t.raised, 0.62)).border_1().border_color(alpha(t.foreground, 0.08));
   }
 
-  card(t, card, number, now) {
+  card(t, s, card, now) {
     const kind = KINDS[card.kind] ?? KINDS.later;
     const tone = card.answer ? t.dim : kind.tone(t);
     const isOpen = this.openKey === card.key;
@@ -177,82 +216,110 @@ export default class Radar extends View {
       ? card.note ? `✎ ${card.note}` : `✓ ${card.answer} · waiting for Claude`
       : card.links ?? (recommended ? `★ ${recommended.label}` : card.source ? `from ${card.source}` : null);
     const multi = this.sessions.length > 1;
-    return this.glass(t, `card-${card.key}`).relative().overflow_hidden()
-      .opacity(this.entered.has(card.key) ? 1 : 0).transition("opacity", { duration: 380, easing: "ease-out" })
-      .when(isOpen, el => el.border_color(alpha(tone, 0.5)).bg(alpha(t.raised, 0.85)))
-      .when(isFresh, el => el.border_color(alpha(tone, 0.55)))
-      // the accent bar, glowing while the card is new
-      .child(div().absolute().left(0).top(0).bottom(0).w(3).bg(tone)
-        .when(isFresh, el => el.loop("opacity", { from: 0.35, to: 1, period: 900 })))
-      .child(h_flex().id(`head-${card.key}`).pl(14).pr(10).py(9).gap(10).items_start().cursor_pointer()
-        .hover(s => s.bg(alpha(t.hover, 0.6)))
+    return this.surface(t, `card-${card.key}`).overflow_hidden()
+      .opacity(this.entered.has(card.key) ? 1 : 0).transition("opacity", { duration: 220, easing: "ease-out" })
+      .when(isOpen, el => el.border_color(alpha(tone, 0.45)).bg(alpha(t.raised, 0.85)))
+      .when(isFresh && !isOpen, el => el.border_color(alpha(tone, 0.55)))
+      .child(Button.new(`head-${card.key}`).w_full().flex().flex_row().px(s.pad).py(s.pad - 2).gap(s.gap).items_start().cursor_pointer()
+        .accessibility_label(`${kind.label}: ${card.title}`)
+        .hover(st => st.bg(alpha(t.hover, 0.6))).focus(st => st.bg(alpha(t.accent, 0.14)))
         .on_click((_e, cx) => { this.openKey = isOpen ? null : card.key; this.commenting = null; cx.notify(); })
-        .child(div().w(18).flex_none().text_size(12).font_semibold().text_color(tone).child(String(number)))
-        .child(v_flex().flex_1().min_w(0).gap(3)
-          .child(h_flex().gap(6).items_center()
-            .child(div().flex_1().min_w(0).truncate().text_size(12.8).font_medium()
-              .text_color(card.answer ? t.muted : t.foreground).child(card.title))
-            .when(isFresh, el => el.child(this.pill(t, `new-${card.key}`, "✦ new", tone).loop("opacity", { from: 0.5, to: 1, period: 700 }))))
-          .when(Boolean(hint) || multi, el => el.child(h_flex().gap(6).min_w(0)
-            .when(multi, el => el.child(div().flex_none().text_size(11).text_color(t.accent).child(`◇ ${card.session}`)))
-            .when(Boolean(hint), el => el.child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(hint))))))
-        .child(div().flex_none().text_size(13).text_color(t.dim).child(isOpen ? "▾" : "›")))
-      .when(isOpen, el => el.child(this.detail(t, card, tone)));
+        .child(div().min_w(16).flex_none().text_size(s.type.title).line_height(1.35).font_semibold().text_color(tone).child(String(card.number)))
+        .child(v_flex().flex_1().min_w(0).gap(4)
+          // the whole title, wrapped: a card is its question, never an ellipsis
+          .child(div().w_full().text_size(s.type.title).line_height(1.35).font_medium()
+            .text_color(card.answer ? t.muted : t.foreground).child(card.title))
+          .when(Boolean(hint) || multi || isFresh, el => el.child(h_flex().gap(8).min_w(0).items_center()
+            .when(isFresh, el => el.child(this.pill(t, `new-${card.key}`, "new", tone)))
+            .when(multi, el => el.child(div().flex_none().text_size(TYPE.meta).text_color(t.accent).child(card.session)))
+            .when(Boolean(hint), el => el.child(div().flex_1().min_w(0).truncate().text_size(TYPE.meta).text_color(t.muted).child(hint))))))
+        .child(div().flex_none().w(12).text_size(s.type.title).line_height(1.35).text_color(t.dim).child(isOpen ? "▾" : "›")))
+      .when(this.failed.has(card.key), el => el.child(div().px(s.pad).pb(8).text_size(TYPE.meta).text_color(t.ansi1)
+        .child("Couldn't hand this answer to Claude. Try again.")))
+      .when(isOpen, el => el.child(this.detail(t, s, card, tone)));
   }
 
-  detail(t, card, tone) {
+  detail(t, s, card, tone) {
     const options = card.options ?? [];
-    const buttons = options.length ? options : card.kind === "decide" ? [] : [{ label: "Done", recommended: true }];
-    const block = (id, label, body, color = t.dim) => v_flex().id(id).gap(4)
-      .child(div().text_size(10.5).font_semibold().text_color(color).child(label))
+    const open = !card.answer;
+    // Decisions answer with their options; anything else is done with one click.
+    const choices = options.length ? options : card.kind === "decide" ? [] : [{ label: "Done", recommended: true }];
+    const commenting = this.commenting === card.key;
+    const block = (id, label, body, color = t.muted) => v_flex().id(id).gap(4)
+      .child(div().text_size(TYPE.label).font_semibold().text_color(color).child(label))
       .child(body);
-    const md = (id, text) => div().text_size(12.3).text_color(t.foreground).child(TextView.markdown(id, text).selectable(true));
-    return v_flex().id(`detail-${card.key}`).px(14).pb(12).pt(2).gap(12)
+    const prose = (id, text, color = t.foreground) => div().max_w(620).text_size(s.type.body).line_height(1.5).text_color(color)
+      .child(TextView.markdown(id, text).selectable(true));
+    return v_flex().id(`detail-${card.key}`).px(s.pad).pb(s.pad).gap(14)
       .child(div().h(1).bg(alpha(t.foreground, 0.07)))
-      .when(Boolean(card.why), el => el.child(block(`why-${card.key}`, "WHY NOW", md(`why-md-${card.key}`, card.why))))
+      .when(Boolean(card.why), el => el.child(block(`why-${card.key}`, "WHY NOW", prose(`why-md-${card.key}`, card.why))))
       .when(Boolean(card.recommendation), el => el.child(block(`rec-${card.key}`, "★ RECOMMENDED",
-        div().text_size(12.3).text_color(tone).child(card.recommendation), tone)))
-      .when(card.kind === "decide" && options.length > 0, el => el.child(block(`opts-${card.key}`, "OPTIONS",
-        v_flex().gap(6).children(options.map((o, n) => h_flex().id(`o-${card.key}-${n}`).gap(8).items_start()
-          .child(div().w(12).flex_none().text_color(o.recommended ? tone : t.dim).child(o.recommended ? "★" : "○"))
-          .child(v_flex().flex_1().min_w(0)
-            .child(div().text_size(12.3).font_medium().text_color(o.recommended ? tone : t.foreground).child(o.label))
-            .when(Boolean(o.effect), el => el.child(div().text_size(11.5).text_color(t.dim).child(o.effect)))))))))
-      .when(Boolean(card.steps), el => el.child(block(`steps-${card.key}`, card.kind === "send" ? "MESSAGE" : "STEPS", md(`steps-md-${card.key}`, card.steps))))
+        prose(`rec-md-${card.key}`, card.recommendation), tone)))
+      .when(Boolean(card.steps), el => el.child(block(`steps-${card.key}`, card.kind === "send" ? "MESSAGE" : "STEPS", prose(`steps-md-${card.key}`, card.steps))))
       .when(Boolean(card.next), el => el.child(block(`next-${card.key}`, "AFTER YOU ANSWER",
-        div().text_size(12).text_color(t.muted).child(card.next))))
-      .when(this.commenting === card.key, el => el.child(Input.new(this.input).h(34).px(10).rounded(9)
-        .border_1().border_color(alpha(t.accent, 0.6)).bg(alpha(t.background, 0.7)).text_size(12.5).text_color(t.foreground)))
-      .child(h_flex().gap(6).flex_wrap()
-        .when(!card.answer, el => el.children(buttons.map((o, n) => this.button(t, `b-${card.key}-${n}`,
-          o.recommended ? `★ ${o.label}` : o.label, o.recommended, tone, (_e, cx) => this.answer(card, o.label, undefined, cx)))))
-        .child(this.button(t, `c-${card.key}`, this.commenting === card.key ? "Send" : "Comment", false, tone, (_e, cx) => {
-          if (this.commenting === card.key) return this.submitComment(cx);
-          this.commenting = card.key;
-          this.input.set_value("");
-          this.input.focus();
-          cx.notify();
-        }))
-        .when(Boolean(card.terminal), el => el.child(this.button(t, `go-${card.key}`, "Go to session ↗", false, tone,
+        prose(`next-md-${card.key}`, card.next, t.muted))))
+      // Each choice is one button carrying its consequence, so nothing is listed twice.
+      .when(open && choices.length > 0, el => el.child(block(`opts-${card.key}`, card.kind === "decide" ? "CHOOSE" : "WHEN IT'S DONE",
+        v_flex().gap(6).children(choices.map((o, n) => this.choice(t, s, card, o, n, tone))))))
+      .when(commenting, el => el.child(this.commentBox(t, s, card)))
+      .child(h_flex().gap(8).flex_wrap().items_center()
+        .when(!commenting, el => el.child(this.button(t, `c-${card.key}`, "Comment", "Write to Claude about this card", (_e, cx) => this.startComment(card, cx))))
+        .child(div().flex_1())
+        .when(Boolean(card.terminal), el => el.child(this.button(t, `go-${card.key}`, "Go to session ↗", `Show ${card.session} in its terminal`,
           () => run("pane.focus", { terminal: card.terminal })))));
   }
 
-  button(t, id, label, primary, tone, onClick) {
-    return div().id(id).h(28).px(12).flex().items_center().rounded(8).cursor_pointer().text_size(12).font_medium()
-      .when(primary, el => el.bg(tone).text_color(t.solid_foreground ?? t.background).hover(s => s.opacity(0.88)))
-      .when(!primary, el => el.bg(alpha(t.foreground, 0.05)).border_1().border_color(alpha(t.foreground, 0.12))
-        .text_color(t.foreground).hover(s => s.bg(alpha(t.foreground, 0.1))))
-      .on_click(onClick).child(label);
+  /** An answer: label and effect in one target, the recommended one filled with the card's tone. */
+  choice(t, s, card, o, n, tone) {
+    const rec = Boolean(o.recommended);
+    return Button.new(`b-${card.key}-${n}`).w_full().min_h(32).flex().flex_col().justify_center().items_start().px(12).py(7).gap(2).rounded(8).cursor_pointer()
+      .accessibility_label(o.effect ? `${o.label}: ${o.effect}` : o.label)
+      .when(rec, el => el.bg(alpha(tone, 0.18)).border_1().border_color(alpha(tone, 0.55)).hover(st => st.bg(alpha(tone, 0.28))))
+      .when(!rec, el => el.bg(alpha(t.foreground, 0.04)).border_1().border_color(alpha(t.foreground, 0.12)).hover(st => st.bg(alpha(t.foreground, 0.09))))
+      .focus(st => st.border_color(t.accent))
+      .on_click((_e, cx) => this.answer(card, o.label, undefined, cx))
+      .child(h_flex().gap(6).items_start()
+        .when(rec, el => el.child(div().flex_none().text_size(s.type.body).font_semibold().text_color(tone).child("★")))
+        .child(div().flex_1().min_w(0).text_size(s.type.body).font_semibold().text_color(rec ? tone : t.foreground).child(o.label)))
+      .when(Boolean(o.effect), el => el.child(div().pl(rec ? 18 : 0).text_size(TYPE.meta).line_height(1.4).text_color(t.muted).child(o.effect)));
   }
 
-  leavingRow(t, key, entry) {
-    return h_flex().id(`gone-${key}`).px(14).py(6).gap(10).rounded(10)
+  /** The comment field: full width, grows with the text, Escape backs out. */
+  commentBox(t, s, card) {
+    const ready = Boolean(this.input.value().trim());
+    return v_flex().id(`comment-${card.key}`).gap(6)
+      .on_key_down((e, cx) => {
+        if (e.key === "escape") { this.cancelComment(cx); cx.stop_propagation(); }
+        else if (e.key === "enter" && (e.modifiers?.platform || e.modifiers?.control)) { this.submitComment(cx); cx.stop_propagation(); }
+      })
+      .child(div().text_size(TYPE.label).font_semibold().text_color(t.muted).child("COMMENT TO CLAUDE"))
+      .child(div().w_full().px(10).py(8).rounded(8).border_1().cursor_text()
+        .border_color(this.typing ? t.accent : alpha(t.foreground, 0.18)).bg(alpha(t.background, 0.7))
+        .child(Textarea.new(this.input).w_full().text_size(s.type.body).text_color(t.foreground)))
+      .child(h_flex().mt(2).gap(8).items_center()
+        .child(div().flex_1())
+        .child(this.button(t, `cancel-${card.key}`, "Cancel", "Discard the comment", (_e, cx) => this.cancelComment(cx)))
+        .child(this.button(t, `send-${card.key}`, "Send", "Send the comment to Claude", (_e, cx) => this.submitComment(cx), true, !ready)));
+  }
+
+  button(t, id, label, description, onClick, primary = false, disabled = false) {
+    return Button.new(id).h(30).px(12).flex().items_center().rounded(8).text_size(TYPE.meta + 0.5).font_medium()
+      .accessibility_label(description).disabled(disabled)
+      .when(primary && !disabled, el => el.bg(t.accent).text_color(t.accent_foreground ?? t.background).cursor_pointer().hover(st => st.opacity(0.88)))
+      .when(!primary || disabled, el => el.bg(alpha(t.foreground, 0.05)).border_1().border_color(alpha(t.foreground, 0.14))
+        .text_color(disabled ? t.dim : t.foreground).when(!disabled, el => el.cursor_pointer().hover(st => st.bg(alpha(t.foreground, 0.1)))))
+      .focus(st => st.border_1().border_color(t.accent))
+      .on_click((e, cx) => { if (!disabled) onClick(e, cx); }).child(label);
+  }
+
+  leavingRow(t, s, key, entry) {
+    return h_flex().id(`gone-${key}`).px(s.pad).py(6).gap(s.gap).rounded(10)
       .opacity(entry.fading ? 0 : 1).transition("opacity", { duration: LEAVE_MS, easing: "ease-in" })
-      .child(div().w(18).text_color(t.done).child("✓"))
-      .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(t.dim).child(entry.item.title));
+      .child(div().min_w(16).text_color(t.done).child("✓"))
+      .child(div().flex_1().min_w(0).truncate().text_size(s.type.body).text_color(t.muted).child(entry.item.title));
   }
 
-  agentRow(t, session, agent, depth) {
+  agentRow(t, s, session, agent, depth) {
     const quiet = agent.status === "running" && agent.quietMs != null && agent.quietMs > STALE_MS;
     const live = agent.status === "running" || agent.status === "waiting";
     const tone = quiet ? t.blocked : agent.status === "waiting" ? t.blocked : live ? t.working
@@ -263,26 +330,31 @@ export default class Radar extends View {
         : agent.status === "waiting" ? div().text_color(tone).frames(["◐", "◓", "◑", "◒"], 180).child("◐")
           : svg("mods/radar/ring.svg").size(12).text_color(tone).spin(800)
       : div().text_color(tone).child(agent.status === "completed" ? "✓" : agent.status === "failed" ? "✕" : "○");
-    const line = !live ? null : quiet ? `quiet for ${ago(agent.quietMs)} · last: ${agent.last ?? "–"}`
-      : agent.last ? `↳ ${agent.last} · ${ago(agent.quietMs ?? 0)} ago` : null;
-    return v_flex().id(`ag-${session.sid}-${agent.id}`).pl(10 + depth * 14).pr(10).py(7).gap(3).rounded(10)
-      .hover(s => s.bg(alpha(t.hover, 0.5)))
+    const last = agent.last?.replace(/\s+/g, " "); // a multi-line command stays one line
+    const line = !live ? null : quiet ? `quiet for ${ago(agent.quietMs)} · last: ${last ?? "–"}`
+      : last ? `↳ ${last} · ${ago(agent.quietMs ?? 0)} ago` : null;
+    const meta = div().flex_none().text_size(TYPE.label).text_color(t.muted).child(`${ago(agent.ageMs)} · ${agent.calls} calls`);
+    const wide = s === SPACE.wide;
+    return v_flex().id(`ag-${session.sid}-${agent.id}`).pl(8 + depth * 14).pr(8).py(6).gap(2).rounded(8)
+      .hover(st => st.bg(alpha(t.hover, 0.5)))
       .child(h_flex().gap(8).items_center()
         .child(div().w(14).flex_none().flex().justify_center().child(status))
-        .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_medium().text_color(live ? t.foreground : t.muted).child(agent.name))
-        .when(Boolean(agent.model), el => el.child(div().flex_none().text_size(10.5).text_color(t.dim).child(agent.model)))
+        .child(div().flex_1().min_w(0).truncate().text_size(s.type.body).font_medium().text_color(live ? t.foreground : t.muted).child(agent.name))
+        .when(Boolean(agent.model) && s !== SPACE.narrow, el => el.child(div().flex_none().text_size(TYPE.label).text_color(t.muted).child(agent.model)))
         // activity sparkline: bars that grow to their new height
         .when(live, el => el.child(h_flex().flex_none().h(14).gap(1).items_end().px(4).py(1).rounded(4).bg(alpha(t.foreground, 0.05))
           .children(agent.spark.map((count, n) => div().id(`sp-${agent.id}-${n}`).w(3).rounded(1)
             .h(count ? Math.max(2, Math.round((count / max) * 12)) : 1)
             .bg(count ? tone : alpha(t.foreground, 0.12))
-            .transition("height", { duration: 500, easing: "ease-out" }))))))
-      .child(h_flex().pl(22).gap(8)
-        .child(div().flex_1().min_w(0).truncate().text_size(11.3).text_color(quiet ? tone : t.dim).child(line ?? ""))
-        .child(div().flex_none().text_size(11).text_color(t.dim).child(`${ago(agent.ageMs)} · ${agent.calls} calls`)));
+            .transition("height", { duration: 500, easing: "ease-out" })))))
+        // finished agents keep age and calls on their one line; wide panels do it for all
+        .when(!line || wide, el => el.child(meta)))
+      .when(Boolean(line), el => el.child(h_flex().pl(22).gap(8)
+        .child(div().flex_1().min_w(0).truncate().text_size(TYPE.meta).text_color(quiet ? tone : t.muted).child(line))
+        .when(!wide, el => el.child(meta))));
   }
 
-  agentsView(t) {
+  agentsView(t, s) {
     const all = this.sessions.flatMap(s => s.agents.map(a => ({ s, a })));
     const live = all.filter(({ a }) => a.status === "running" || a.status === "waiting" || a.status === "pending");
     const running = live.filter(({ a }) => a.status === "running" && !(a.quietMs > STALE_MS)).length;
@@ -293,50 +365,49 @@ export default class Radar extends View {
       : "none yet";
     const multi = this.sessions.length > 1;
     const rank = a => ({ waiting: 0, running: 1, pending: 2 })[a.status] ?? 5;
-    return v_flex().id("agents").gap(4)
+    return v_flex().id("agents").gap(6)
       .child(this.sectionHead(t, "agents-head", "⚙ Agents", t.working, note))
-      .when(all.length > 0, el => el.child(this.glass(t, "agents-glass").p(4).gap(1).children(
-        this.sessions.flatMap(s => {
-          const rows = [...s.agents].sort((x, y) => rank(x) - rank(y))
-            .map(a => this.agentRow(t, s, a, a.parentId && s.agents.some(p => p.id === a.parentId) ? 1 : 0));
+      .when(all.length > 0, el => el.child(this.surface(t, "agents-surface").p(4).gap(1).children(
+        this.sessions.flatMap(session => {
+          const rows = [...session.agents].sort((x, y) => rank(x) - rank(y))
+            .map(a => this.agentRow(t, s, session, a, a.parentId && session.agents.some(p => p.id === a.parentId) ? 1 : 0));
           if (!rows.length) return [];
           return multi
-            ? [div().id(`sess-${s.sid}`).px(10).pt(6).pb(2).text_size(10.5).font_semibold().text_color(t.accent).child(`◇ ${s.name}`), ...rows]
+            ? [div().id(`sess-${session.sid}`).px(8).pt(8).pb(2).text_size(TYPE.label).font_semibold().text_color(t.accent).child(session.name), ...rows]
             : rows;
         }))));
   }
 
-  contextView(t, session) {
+  contextView(t, s, session) {
     const m = session.meter;
     if (!m?.parts?.length) return null;
     const palette = [t.accent, t.ansi5, t.ansi2, t.ansi6, t.ansi3, t.ansi4];
     const hot = m.pct >= 80, tone = m.pct >= 80 ? t.ansi1 : m.pct >= 60 ? t.ansi3 : t.ansi2;
-    const inner = Math.max(80, this.width - 2 * 10 - 2 * 12 - 2);
+    const pct = n => `${Math.max(0, Math.min(100, n))}%`; // the bar follows the panel's width by itself
     const note = `${m.pct}%${m.compactAt ? ` · compacts at ${kilo(m.compactAt)}` : ""}${m.turnsLeft != null && m.turnsLeft <= 30 ? ` · ~${m.turnsLeft} turns` : ""}`;
     const label = this.sessions.length > 1 ? `▤ Context · ${session.name}` : "▤ Context";
-    return v_flex().id(`ctx-${session.sid}`).gap(4)
+    return v_flex().id(`ctx-${session.sid}`).gap(6)
       .child(this.sectionHead(t, `ctx-head-${session.sid}`, label, tone, note))
-      .child(this.glass(t, `ctx-glass-${session.sid}`).px(12).py(10).gap(8)
-        .child(div().id(`bar-${session.sid}`).relative().h(8).w(inner).rounded(4).bg(alpha(t.foreground, 0.08)).overflow_hidden()
-          .child(h_flex().h_full().children(m.parts.map((p, n) => div().id(`seg-${session.sid}-${n}`).h_full()
-            .w(Math.max(0, (p.pct / 100) * inner)).bg(palette[n % palette.length])
-            .transition("width", { duration: 900, easing: "ease-out" }))))
+      .child(this.surface(t, `ctx-surface-${session.sid}`).px(s.pad).py(10).gap(8)
+        .child(div().id(`bar-${session.sid}`).relative().h(8).w_full().rounded(4).bg(alpha(t.foreground, 0.08)).overflow_hidden()
+          .child(h_flex().h_full().w_full().children(m.parts.map((p, n) => div().id(`seg-${session.sid}-${n}`).h_full().flex_none()
+            .w(pct(p.pct)).bg(palette[n % palette.length]))))
           .when(Boolean(m.compactPct), el => el.child(div().id(`mark-${session.sid}`).absolute().top(0).bottom(0).w(2).bg(t.ansi3)
-            .left(Math.round(((m.compactPct ?? 0) / 100) * inner)).transition("left", { duration: 600, easing: "ease-out" })
+            .left(pct(m.compactPct ?? 0))
             .when(hot, el => el.loop("opacity", { from: 0.3, to: 1, period: 1100 })))))
-        .child(h_flex().flex_wrap().gap(10).children(m.parts.map((p, n) => h_flex().id(`lg-${session.sid}-${n}`).gap(5).items_center()
+        .child(h_flex().flex_wrap().gap_x(12).gap_y(4).children(m.parts.map((p, n) => h_flex().id(`lg-${session.sid}-${n}`).gap(6).items_center()
           .child(div().size(7).rounded(4).bg(palette[n % palette.length]))
-          .child(div().text_size(11).text_color(t.muted).child(`${p.name} ${p.pct}%`))))));
+          .child(div().text_size(TYPE.label).text_color(t.muted).child(`${p.name} ${p.pct}%`))))));
   }
 
   render(cx) {
     const t = theme();
     const now = Date.now();
+    const s = SPACE[tier(this.width)];
     const cards = this.cards();
     const open = cards.filter(c => !c.answer);
     const answered = cards.filter(c => c.answer);
     const counts = ORDER.map(k => [k, open.filter(c => c.kind === k).length]).filter(([, n]) => n > 0);
-    const position = card => cards.indexOf(card) + 1;
     const leaving = [...this.leaving.entries()];
     const groups = [
       ...ORDER.map(kind => ({ id: kind, label: `${KINDS[kind].glyph} ${KINDS[kind].label}`, tone: KINDS[kind].tone(t), of: open.filter(c => c.kind === kind) })),
@@ -344,22 +415,22 @@ export default class Radar extends View {
     ];
     const bare = props()?.bare === true;
 
-    const header = h_flex().id("radar-head").h(bare ? 32 : 42).flex_none().px(14).gap(8).items_center()
+    const header = h_flex().id("radar-head").w_full().max_w(MEASURE).mx_auto().h(bare ? 36 : 44).flex_none().px(s.edge + 4).gap(8).items_center()
       .when(!bare, el => el.border_b(1).border_color(t.border))
       .child(div().size(7).rounded(4).bg(open.length ? t.ansi3 : t.done)
         .when(open.length > 0, el => el.loop("opacity", { from: 0.35, to: 1, period: 1600 })))
-      .child(div().flex_none().font_medium().text_size(12.5).child(open.length ? "Needs you" : "Radar"))
+      .child(div().flex_none().font_semibold().text_size(s.type.title).child(open.length ? "Needs you" : "Radar"))
       .child(div().flex_1())
-      .child(h_flex().flex_none().gap(4).children(counts.map(([k, n]) => this.pill(t, `count-${k}`, this.width >= 420 ? `${n} ${KINDS[k].short}` : `${KINDS[k].glyph} ${n}`, KINDS[k].tone(t)))));
+      .child(h_flex().flex_none().gap(4).children(counts.map(([k, n]) => this.pill(t, `count-${k}`, s === SPACE.narrow ? `${KINDS[k].glyph} ${n}` : `${n} ${KINDS[k].short}`, KINDS[k].tone(t)))));
 
-    const empty = this.glass(t, "empty").items_center().py(26).px(18).gap(6)
+    const empty = this.surface(t, "empty").items_center().py(28).px(20).gap(8)
       .child(svg("mods/radar/radar.svg").size(26).text_color(alpha(t.accent, 0.8)).spin(6000))
-      .child(div().text_size(13).font_medium().text_color(t.foreground).child(this.sessions.length ? "Nothing waiting on you" : "No Claude session connected"))
-      .child(div().text_size(11.5).text_color(t.dim).text_center().child(this.sessions.length
+      .child(div().text_size(s.type.title).font_medium().text_color(t.foreground).child(this.sessions.length ? "Nothing waiting on you" : "No Claude session connected"))
+      .child(div().max_w(320).text_size(s.type.body).line_height(1.5).text_color(t.muted).text_center().child(this.sessions.length
         ? "Decisions, tasks and messages land here as Claude and its agents report them."
         : "Start Claude Code in a Herdr terminal with the radar mod: its cards, agents and context show up here."));
 
-    return v_flex().id("radar").size_full().min_h(0).overflow_hidden().text_color(t.foreground).text_size(13)
+    return v_flex().id("radar").size_full().min_h(0).overflow_hidden().text_color(t.foreground).text_size(s.type.body)
       .when(!bare, el => el.rounded(10).bg(t.background).border_1().border_color(t.border))
       .on_size_change(({ width }, cx) => {
         // Sizes arrive in window px; layout lengths are zoom-free.
@@ -367,14 +438,15 @@ export default class Radar extends View {
         if (Math.abs(logical - this.width) > 1) { this.width = logical; cx.notify(); }
       })
       .child(header)
-      .child(v_flex().id("radar-scroll").flex_1().min_h(0).overflow_y_scrollbar().px(10).pb(14).pt(4).gap(8)
-        .when(cards.length === 0 && leaving.length === 0, el => el.child(empty))
-        .children(groups.filter(g => g.of.length || leaving.some(([, e]) => (g.id === "answered" ? false : e.item.kind === g.id))).map(g =>
-          v_flex().id(`group-${g.id}`).gap(6)
-            .child(this.sectionHead(t, `head-${g.id}`, g.label, g.tone, g.note ? `${g.of.length} · ${g.note}` : String(g.of.length)))
-            .children(g.of.map(card => this.card(t, card, position(card), now)))
-            .children(leaving.filter(([, e]) => e.item.kind === g.id).map(([key, e]) => this.leavingRow(t, key, e)))))
-        .when(this.sessions.length > 0, el => el.child(this.agentsView(t)))
-        .children(this.sessions.map(s => this.contextView(t, s)).filter(Boolean)));
+      .child(v_flex().id("radar-scroll").flex_1().min_h(0).overflow_y_scrollbar().px(s.edge).pb(16).pt(2)
+                .child(v_flex().id("radar-column").w_full().max_w(MEASURE - 2 * s.edge).mx_auto().gap(s.gap)
+          .when(cards.length === 0 && leaving.length === 0, el => el.child(empty))
+          .children(groups.filter(g => g.of.length || leaving.some(([, e]) => (g.id === "answered" ? false : e.item.kind === g.id))).map(g =>
+            v_flex().id(`group-${g.id}`).gap(6)
+              .child(this.sectionHead(t, `head-${g.id}`, g.label, g.tone, g.note ? `${g.of.length} · ${g.note}` : String(g.of.length)))
+              .children(g.of.map(card => this.card(t, s, card, now)))
+              .children(leaving.filter(([, e]) => e.item.kind === g.id).map(([key, e]) => this.leavingRow(t, s, key, e)))))
+          .when(this.sessions.length > 0, el => el.child(this.agentsView(t, s)))
+          .children(this.sessions.map(session => this.contextView(t, s, session)).filter(Boolean))));
   }
 }
