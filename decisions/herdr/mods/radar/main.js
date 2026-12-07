@@ -54,7 +54,8 @@ export default class Radar extends View {
     this.width = 368;
     this.input = TextareaState.new({ value: "", placeholder: "Write to Claude about this card…", rows: 2 });
     this.input.set_auto_grow(2, 8);
-    this.input.on("submit", (_e, cx) => this.submitComment(cx));
+    // Plain Enter is a new line; only Cmd/Ctrl+Enter sends, so half a comment never reaches Claude.
+    this.input.on("submit", (e, cx) => { if (e?.secondary) this.submitComment(cx); });
     this.input.on("change", (_e, cx) => cx.notify()); // Send enables with the first character
     this.input.on("focus", (_e, cx) => { this.typing = true; cx.notify(); });
     this.input.on("blur", (_e, cx) => { this.typing = false; cx.notify(); });
@@ -248,7 +249,7 @@ export default class Radar extends View {
     const block = (id, label, body, color = t.muted) => v_flex().id(id).gap(4)
       .child(div().text_size(TYPE.label).font_semibold().text_color(color).child(label))
       .child(body);
-    const prose = (id, text, color = t.foreground) => div().max_w(620).text_size(s.type.body).line_height(1.5).text_color(color)
+    const prose = (id, text) => div().max_w(620).text_size(s.type.body).line_height(1.5).text_color(t.foreground)
       .child(TextView.markdown(id, text).selectable(true));
     return v_flex().id(`detail-${card.key}`).px(s.pad).pb(s.pad).gap(14)
       .child(div().h(1).bg(alpha(t.foreground, 0.07)))
@@ -257,7 +258,7 @@ export default class Radar extends View {
         prose(`rec-md-${card.key}`, card.recommendation), tone)))
       .when(Boolean(card.steps), el => el.child(block(`steps-${card.key}`, card.kind === "send" ? "MESSAGE" : "STEPS", prose(`steps-md-${card.key}`, card.steps))))
       .when(Boolean(card.next), el => el.child(block(`next-${card.key}`, "AFTER YOU ANSWER",
-        prose(`next-md-${card.key}`, card.next, t.muted))))
+        prose(`next-md-${card.key}`, card.next))))
       // Each choice is one button carrying its consequence, so nothing is listed twice.
       .when(open && choices.length > 0, el => el.child(block(`opts-${card.key}`, card.kind === "decide" ? "CHOOSE" : "WHEN IT'S DONE",
         v_flex().gap(6).children(choices.map((o, n) => this.choice(t, s, card, o, n, tone))))))
