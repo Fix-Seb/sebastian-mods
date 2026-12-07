@@ -18,7 +18,7 @@ const KINDS = {
   decide: { label: "To decide", short: "decide", glyph: "◆", tone: t => t.ansi3 },
   do: { label: "Your turn", short: "yours", glyph: "▶", tone: t => t.accent },
   send: { label: "To send", short: "send", glyph: "✉", tone: t => t.ansi5 },
-  later: { label: "Later", short: "later", glyph: "◷", tone: t => t.dim },
+  later: { label: "Later", short: "later", glyph: "◷", tone: t => t.muted }, // dim fails 4.5:1 on raised
 };
 const ORDER = ["decide", "do", "send", "later"];
 
@@ -94,9 +94,11 @@ export default class Radar extends View {
 
   followFocus(cx) {
     const term = focused()?.terminal ?? null;
-    if (term === this.focusTerm) return;
-    this.focusTerm = term;
     const s = this.sessions.find(s => s.terminal && s.terminal === term);
+    // keyed on terminal and its chat: a chat starting in the already-focused terminal still gets picked
+    const seen = `${term}|${s?.sid ?? ""}`;
+    if (seen === this.focusTerm) return;
+    this.focusTerm = seen;
     if (s && s.sid !== this.chatSid) this.pickChat(s.sid, cx);
   }
 
@@ -170,7 +172,7 @@ export default class Radar extends View {
     for (const key of nowKeys) if (!this.entered.has(key)) fresh = true;
     this.sessions = next;
     setShared("radar.open", this.cards().filter(c => !c.answer).length);
-    if (this.focusTerm === undefined) this.followFocus(cx);
+    this.followFocus(cx);
     cx.notify();
     if (fresh) cx.timer.after(30, cx => { for (const key of nowKeys) this.entered.add(key); cx.notify(); });
     const youngest = Math.max(0, ...next.flatMap(s => s.items.map(i => i.at ?? 0)));
@@ -262,7 +264,7 @@ export default class Radar extends View {
 
   card(t, s, card, now) {
     const kind = KINDS[card.kind] ?? KINDS.later;
-    const tone = card.answer ? t.dim : kind.tone(t);
+    const tone = card.answer ? t.muted : kind.tone(t);
     const isOpen = this.openKey === card.key;
     const isFresh = !card.answer && card.at && now - card.at < FRESH_MS;
     const recommended = (card.options ?? []).find(o => o.recommended);
@@ -374,7 +376,7 @@ export default class Radar extends View {
     const quiet = agent.status === "running" && agent.quietMs != null && agent.quietMs > STALE_MS;
     const live = agent.status === "running" || agent.status === "waiting";
     const tone = quiet ? t.blocked : agent.status === "waiting" ? t.blocked : live ? t.working
-      : agent.status === "failed" ? t.ansi1 : agent.status === "completed" ? t.done : t.idle;
+      : agent.status === "failed" ? t.ansi1 : agent.status === "completed" ? t.done : t.muted;
     const status = live
       ? quiet ? div().text_color(tone).loop("opacity", { from: 0.3, to: 1, period: 1400 }).child("⏸")
         : agent.status === "waiting" ? div().text_color(tone).frames(["◐", "◓", "◑", "◒"], 180).child("◐")
@@ -488,7 +490,7 @@ export default class Radar extends View {
     const running = session.agents.filter(a => a.status === "running" || a.status === "waiting");
     if (top && top !== "later") return { tone: KINDS[top].tone(t), busy: running.length > 0, word: "needs you" };
     if (running.length) return { tone: t.working, busy: true, word: `${running.length} at work` };
-    return { tone: t.idle, busy: false, word: "quiet" };
+    return { tone: t.muted, busy: false, word: "quiet" };
   }
 
   /** A chat's mark: a ring in its state's tone, spinning while its agents work. */
@@ -536,7 +538,7 @@ export default class Radar extends View {
       .child(v_flex().flex_1().min_w(0)
         .child(div().truncate().text_size(s.type.title + 1).font_semibold().child(session.title || session.name))
         .child(div().truncate().text_size(TYPE.meta).text_color(t.muted)
-          .child([session.title ? session.name : String(session.sid).slice(0, 4), `started ${ago(now - (session.started ?? now))} ago`].join(" · "))))
+          .child([session.title ? session.name : String(session.sid).slice(0, 4), session.started && `started ${ago(now - session.started)} ago`].filter(Boolean).join(" · "))))
       .when(s !== SPACE.narrow, el => el.child(div().flex_none().text_size(TYPE.label).font_semibold().text_color(tone).child(word.toUpperCase())))
       .when(Boolean(session.terminal), el => el.child(this.button(t, "chat-go", "Go to ↗", `Show ${label(session, false)} in its terminal`,
         () => run("pane.focus", { terminal: session.terminal }))));
