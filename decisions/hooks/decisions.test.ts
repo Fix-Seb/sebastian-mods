@@ -72,6 +72,12 @@ for (const surface of ['terminal', 'desktop'] as const) {
     expect(((await ui.find({ key: 'in-1' })) as any).props.value).toBe('half a thought')
     await ui.input({ key: 'in-1', text: 'founder is Andrea\nand the org id changed' })
     expect(sent.at(-1)).toBe('[item 1] Oxeia repoint — comment: founder is Andrea\nand the org id changed')
+    // the Send button under the field sends the draft too, for mouse users
+    await ui.press({ key: 'open-1' })
+    await ui.press({ key: 'c-1' })
+    await ui.input({ key: 'in-1', text: 'via the button', kind: 'change' })
+    await ui.press({ key: 'send-1' })
+    expect(sent.at(-1)).toBe('[item 1] Oxeia repoint — comment: via the button')
 
     await call({ action: 'resolve', id: '2' })
     expect(await ui.find({ text: 'Nudge in the decline dialog?' })).toBeUndefined()
@@ -158,12 +164,19 @@ test('narrow pane keeps labels whole', async ($, on) => {
   await $.session.start({ cwd: '/' } as never)
   const ui = await $.ui.mount({ plugin: 'decisions', surface: 'terminal', component: 'Pane', requestId: 'decisions', props: { ...PANE, bodyColumns: 36 }, viewport: { columns: 36, rows: 40 } } as never)
   // the section label sits in a box that never shrinks, the note on its own line
-  const label = await ui.find({ text: '⚙ AGENTS' })
+  const label = await ui.find({ text: '◎ AGENTS' })
   expect(label).toBeDefined()
   expect(await ui.find({ text: 'none yet' })).toBeDefined()
   expect(await ui.find({ text: '▤ CONTEXT' })).toBeDefined()
   expect(await ui.find({ text: '0% · compacts at 967k' })).toBeDefined()
   expect(await ui.find({ text: 'System tools 2%' })).toBeDefined()
+  // the content follows the pane up to a readable measure, then stops growing
+  const width = async () => ((await ui.find({ key: 'body' })) as any).props.width
+  expect(await width()).toBe(36)
+  await ui.redraw({ ...PANE, bodyColumns: 70 } as never)
+  expect(await width()).toBe(70)
+  await ui.redraw({ ...PANE, bodyColumns: 160 } as never)
+  expect(await width()).toBe(100)
 })
 
 // Herdr bridge: silent without HC_TERMINAL_ID; inside Herdr it publishes a snapshot and takes answers from the inbox.

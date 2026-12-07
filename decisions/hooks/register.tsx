@@ -27,8 +27,8 @@ const sent = atom({ plugin: 'decisions', key: 'sent' } as const, {})
 
 const KINDS: Record<Kind, { label: string; icon: string; color: string }> = {
   decide: { label: 'To decide', icon: '◆', color: 'warning' },
-  do: { label: 'Your turn', icon: '▶', color: 'suggestion' },
-  send: { label: 'To send', icon: '✉', color: 'claude' },
+  do: { label: 'Your turn', icon: '▸', color: 'suggestion' },
+  send: { label: 'To send', icon: '→', color: 'claude' },
   later: { label: 'Later', icon: '◷', color: 'subtle' },
 }
 const ORDER: Kind[] = ['decide', 'do', 'send', 'later']
@@ -54,8 +54,21 @@ const REQUIRED: Record<Kind, (keyof Item)[]> = {
 const optionsOf = (item: Item): Option[] =>
   (item.options ?? []).map(o => (typeof o === 'string' ? { label: o } : o))
 
-/** Display order: by kind, then oldest first. Position + 1 is the number shown. */
-const ordered = (list: Item[]) => ORDER.flatMap(k => list.filter(i => i.kind === k))
+/** Display order: open cards by kind, then answered ones; oldest first. Position + 1 is the number shown. */
+const ordered = (list: Item[]) => [false, true].flatMap(done => ORDER.flatMap(k => list.filter(i => i.kind === k && !i.answer === !done)))
+
+/** Widest the pane's content grows: past this, lines get too long to read and controls drift from their text. */
+const MEASURE = 100
+
+/** How the pane lays out at a size: width-driven steps, plus a comment field that grows with the height. */
+export const fit = (cols: number, rows: number) => {
+  const narrow = cols < 48
+  const padX = narrow ? 1 : 2
+  const width = Math.min(cols, MEASURE)
+  // Narrow wraps a comment onto more lines, so it gets one more row.
+  const inputRows = Math.max(3, Math.min(8, Math.floor(rows / 8) + (narrow ? 1 : 0)))
+  return { narrow, wide: cols >= 80, padX, width, room: width - padX * 2, indent: narrow ? 1 : 2, inputRows }
+}
 
 const summary = (list: Item[]) =>
   ORDER.map(k => [k, list.filter(i => i.kind === k && !i.answer).length] as const)
@@ -435,16 +448,14 @@ export const register: Register = on => {
     const acts = await read($, activity)
     await read($, tick)
     const agents = await $.agent.list()
+    const m = await read($, meter)
     const now = Date.now()
     const props = e.props as { bodyColumns?: number; scroll?: { bodyRows?: number } }
     // The pane's own room, not the whole terminal: a docked pane loses the tab and close rows.
     const rows = props.scroll?.bodyRows ?? e.viewport?.rows ?? 48
     const cols = props.bodyColumns ?? 60
-    // Responsive steps: narrow drops padding, stats and side notes; tall gives the list more room.
-    const narrow = cols < 48
-    const wide = cols >= 80
-    const padX = narrow ? 1 : 2
-    const topRows = Math.max(10, Math.floor(rows * (rows >= 40 ? 0.7 : 0.6)))
+    // Responsive steps: narrow drops padding, stats and side notes; past MEASURE the content stops growing.
+    const { narrow, wide, padX, width, room, indent, inputRows } = fit(cols, rows)
     const pos = (item: Item) => list.indexOf(item) + 1
 
     const answer = async (item: Item, choice: string, note?: string) => {
@@ -465,10 +476,12 @@ export const register: Register = on => {
       await update($, open, () => id)
     }
 
+    // One spacing scale everywhere: 0 inside a group, 1 blank row between groups.
+    // A section label sits right on its body, so the label reads as the body's heading.
     const section = (label: string, body: unknown, color = 'subtle') => (
       <Box flexDirection="column">
         <Text color={color} bold>{label}</Text>
-        <Box paddingLeft={narrow ? 1 : 2} marginTop={narrow ? 0 : 1}>{body}</Box>
+        <Box paddingLeft={indent} flexDirection="column">{body}</Box>
       </Box>
     )
     // A marker column and a text column: wrapped lines stay indented under the text, not under the marker.
@@ -478,79 +491,96 @@ export const register: Register = on => {
         <Box flexGrow={1} flexShrink={1} flexDirection="column">{body}</Box>
       </Box>
     )
-    // Field height follows the pane: more lines when there is room.
-    const inputRows = rows >= 40 ? 5 : rows >= 24 ? 4 : 3
 
-    // ── Top: detail view ────────────────────────────────────────
+    // ── Detail view ─────────────────────────────────────────────
     const detail = (selected: Item) => {
       const k = KINDS[selected.kind]
       const opts = optionsOf(selected)
-      const buttons = opts.length ? opts : selected.kind === 'decide' ? [] : [{ label: 'Done', recommended: true }]
+      const isDecide = selected.kind === 'decide'
+      const isWriting = writing === selected.id
       const meta = [selected.origin && `◇ ${selected.origin.session}`, selected.source && `from ${selected.source}`, selected.links].filter(Boolean).join('  ·  ')
+      const send = () => {
+        const v = (drafts.get(selected.id) ?? '').trim()
+        drafts.delete(selected.id)
+        return v ? answer(selected, '', v) : update($, commenting, () => null)
+      }
+      const toggle = () => update($, commenting, c => (c === selected.id ? null : selected.id))
       return (
-        <Box flexDirection="column" paddingX={narrow ? 1 : wide ? 3 : 2} paddingY={1} gap={narrow ? 1 : 2}>
+        <Box flexDirection="column" width={width} paddingX={padX} paddingY={1} gap={1}>
           <Button key="back" label="‹ Back" plain hotkey="b" onPress={go(null)} />
           <Box flexDirection="column">
-            <Box flexDirection="row" gap={1}>
-              <Box flexShrink={0}><Text color={k.color} bold>{`${k.icon} ${pos(selected)}`}</Text></Box>
-              <Box flexGrow={1} flexShrink={1}><Text bold wrap="wrap">{selected.title}</Text></Box>
+            {hang(k.icon, <Text bold wrap="wrap">{selected.title}</Text>, k.color)}
+            <Box paddingLeft={2} flexDirection="column">
+              <Text dimColor wrap="wrap">{[`${k.label} · ${pos(selected)} of ${list.length}`, meta].filter(Boolean).join('  ·  ')}</Text>
             </Box>
-            {meta ? <Text dimColor wrap="wrap">{meta}</Text> : null}
           </Box>
           {selected.why && section('WHY NOW', <Markdown key={`why-${selected.id}`} text={selected.why} />)}
           {selected.recommendation && section('RECOMMENDED', <Text wrap="wrap">{selected.recommendation}</Text>, k.color)}
-          {opts.length > 0 && selected.kind === 'decide' &&
+          {/* Each option is its own button with its effect under it: read and act in one place. */}
+          {opts.length > 0 && isDecide &&
             section(
-              'OPTIONS',
+              selected.answer ? 'OPTIONS' : 'CHOOSE',
               <Box flexDirection="column" gap={1}>
-                {opts.map((o, n) =>
-                  hang(o.recommended ? '★' : '·', (
+                {opts.map((o, n) => {
+                  const chosen = selected.answer === o.label
+                  const mark = chosen ? '✓' : o.recommended ? '★' : '·'
+                  const markColor = chosen ? 'success' : o.recommended ? k.color : 'subtle'
+                  return hang(mark, (
                     <>
-                      <Text bold={o.recommended} color={o.recommended ? k.color : undefined} wrap="wrap">{o.label}</Text>
-                      {o.effect ? <Text dimColor wrap="wrap">{o.effect}</Text> : null}
+                      {selected.answer
+                        ? <Text bold={chosen} dimColor={!chosen} wrap="wrap">{o.label}</Text>
+                        : <Box><Button key={`opt-${selected.id}-${n}`} label={o.label} variant={o.recommended ? 'primary' : 'secondary'} onPress={() => answer(selected, o.label)} /></Box>}
+                      {o.effect ? <Box paddingLeft={selected.answer ? 0 : 2}><Text dimColor wrap="wrap">{o.effect}</Text></Box> : null}
                     </>
-                  ), o.recommended ? k.color : 'subtle', `o-${n}`),
-                )}
+                  ), markColor, `o-${n}`)
+                })}
               </Box>,
+              k.color,
             )}
           {selected.steps && section(selected.kind === 'send' ? 'MESSAGE' : 'STEPS', <Markdown key={`md-${selected.id}`} text={selected.steps} />)}
           {selected.next && section('AFTER YOU ANSWER', <Text wrap="wrap">{selected.next}</Text>)}
           {selected.answer && (
             <Text color="success" wrap="wrap">{selected.note ? `✎ You wrote: ${selected.note}` : `✓ You chose: ${selected.answer}`} · waiting for Claude</Text>
           )}
-          {writing === selected.id && (
+          {isWriting ? (
+            // The field, then its own Send and Cancel right under it: nothing else sits between.
             <Box flexDirection="column">
-              <Text dimColor>Comment · Enter sends</Text>
-              <Input key={`in-${selected.id}`} placeholder="Write to Claude about this item…" submitLabel="Send" autoFocus
+              <Box flexDirection="row" gap={2}>
+                <Box flexShrink={0}><Text color="claude" bold>COMMENT TO CLAUDE</Text></Box>
+                {narrow ? null : <Text dimColor wrap="truncate-end">Enter sends</Text>}
+              </Box>
+              <Input key={`in-${selected.id}`} placeholder="What should Claude know or do about this?" submitLabel="send" autoFocus
                 rows={inputRows} value={drafts.get(selected.id)}
                 onInput={(v: string) => void drafts.set(selected.id, v)}
                 onSubmit={(v: string) => {
-                  drafts.delete(selected.id)
-                  return v.trim() ? answer(selected, '', v.trim()) : update($, commenting, () => null)
+                  drafts.set(selected.id, v)
+                  return send()
                 }} />
+              <Box flexDirection="row" flexWrap="wrap" columnGap={2} marginTop={1}>
+                <Button key={`send-${selected.id}`} label="Send" variant="primary" onPress={send} />
+                <Button key={`c-${selected.id}`} label="Cancel" hotkey="c" onPress={toggle} />
+              </Box>
+            </Box>
+          ) : (
+            <Box flexDirection="row" flexWrap="wrap" columnGap={2} rowGap={1}>
+              {!selected.answer && !isDecide && (opts.length ? opts : [{ label: 'Done', recommended: true }]).map((o, n) => (
+                <Button key={`opt-${selected.id}-${n}`} label={o.label} variant={o.recommended ? 'primary' : 'secondary'} onPress={() => answer(selected, o.label)} />
+              ))}
+              <Button key={`c-${selected.id}`} label="Comment" hotkey="c" onPress={toggle} />
             </Box>
           )}
-          <Box flexDirection="row" flexWrap="wrap" columnGap={narrow ? 2 : 3} rowGap={1}>
-            {!selected.answer && buttons.map((o, n) => (
-              <Button key={`opt-${selected.id}-${n}`} label={o.label} variant={o.recommended ? 'primary' : 'secondary'} onPress={() => answer(selected, o.label)} />
-            ))}
-            <Button key={`c-${selected.id}`} label={writing === selected.id ? 'Cancel' : 'Comment'} hotkey="c"
-              onPress={() => update($, commenting, c => (c === selected.id ? null : selected.id))} />
-          </Box>
         </Box>
       )
     }
 
-    // ── Top: list view ──────────────────────────────────────────
-    // A section header: label, count, then a rule to the edge.
-    // The label never shrinks (no more "CONT / EXT"); the note truncates, and on a narrow pane
-    // it moves under the label so it never wraps word by word.
+    // ── List view ───────────────────────────────────────────────
+    // A section header: label, count, then a rule to the edge of the content.
+    // The label never shrinks; a long note moves under the label so it never wraps word by word.
     // The rule is only as long as the room left after label and note: a full-width rule made
     // flexbox shrink the note to "compac…" even with space to spare.
     const rule = (label: string, color: string, note?: string) => {
-      const room = cols - padX * 2
-      const stacked = !!note && (narrow || label.length + note.length + 8 > room)
-      const used = label.length + 1 + (note && !stacked ? note.length + 2 : 0) + 2
+      const stacked = !!note && label.length + note.length + 8 > room
+      const used = label.length + 2 + (note && !stacked ? note.length + 2 : 0)
       const line = (
         <Box flexGrow={1} flexShrink={1}>
           <Text dimColor wrap="truncate-end">{'─'.repeat(Math.max(3, room - used))}</Text>
@@ -573,26 +603,31 @@ export const register: Register = on => {
       )
     }
 
-    // One line per card, its hint under it; single lines never mis-wrap.
-    const row = (item: Item) => {
-      const k = KINDS[item.kind]
-      const n = pos(item)
+    const hintOf = (item: Item) => {
       const rec = optionsOf(item).find(o => o.recommended)
       const own = item.answer ? (item.note ? `✎ ${item.note}` : `✓ ${item.answer}`) : item.links ?? (rec && `★ ${rec.label}`)
-      const hint = item.origin ? [`◇ ${item.origin.session}`, own].filter(Boolean).join('  ·  ') : own
+      return item.origin ? [`◇ ${item.origin.session}`, own].filter(Boolean).join('  ·  ') : own
+    }
+
+    // One line per card, its hint under it; single lines never mis-wrap.
+    // The title is the button: the terminal draws its hotkey in front ("1: Title"), so the number
+    // shows once and the whole title is the target. Past 9 there is no hotkey, so the number is drawn.
+    const row = (item: Item) => {
+      const n = pos(item)
+      const hint = hintOf(item)
+      const many = list.length > 9
       return (
-        <Box key={`row-${item.id}`} flexDirection="column" paddingLeft={1}>
-          <Box flexDirection="row" gap={2}>
-            <Box flexShrink={0}><Text color={item.answer ? 'subtle' : k.color} bold>{String(n).padStart(2)}</Text></Box>
+        <Box key={`row-${item.id}`} flexDirection="column">
+          <Box flexDirection="row">
+            {n > 9 ? <Box flexShrink={0}><Text color="claude">{`${n}: `}</Text></Box> : many ? <Box flexShrink={0} width={1} /> : null}
             <Box flexGrow={1} flexShrink={1}>
-              <Text bold={!item.answer} dimColor={!!item.answer} wrap="truncate-end">{item.title}</Text>
-            </Box>
-            <Box flexShrink={0}>
-              <Button key={`open-${item.id}`} label={narrow ? '›' : 'Open ›'} plain hotkey={n <= 9 ? String(n) : undefined} onPress={go(item.id)} />
+              <Button key={`open-${item.id}`} plain hotkey={n <= 9 ? String(n) : undefined} onPress={go(item.id)}>
+                <Text bold={!item.answer} dimColor={!!item.answer} wrap="truncate-end">{item.title}</Text>
+              </Button>
             </Box>
           </Box>
           {hint ? (
-            <Box paddingLeft={4}>
+            <Box paddingLeft={many ? 4 : 3}>
               <Text dimColor wrap="truncate-end">{hint}</Text>
             </Box>
           ) : null}
@@ -600,47 +635,50 @@ export const register: Register = on => {
       )
     }
 
-    const listView = () => {
+    const groups: [string, string, Item[]][] = [
+      ...ORDER.map(k => [`${KINDS[k].icon} ${KINDS[k].label.toUpperCase()}`, KINDS[k].color, list.filter(i => i.kind === k && !i.answer)] as [string, string, Item[]]),
+      ['✓ ANSWERED', 'subtle', list.filter(i => i.answer)],
+    ]
+    const open_ = list.filter(i => !i.answer).length
+
+    const listView = (budget: number) => {
       if (list.length === 0)
         return (
-          <Box flexDirection="column" paddingX={padX} paddingY={1} gap={1}>
+          <Box flexDirection="column" paddingX={padX} paddingY={1}>
             <Text bold>Nothing waiting on you</Text>
-            <Text dimColor>Decisions, tasks and messages land here as agents report.</Text>
-            {isMaster ? <Text color="claude">{`◇ master · watching ${others.length} other sessions`}</Text> : null}
+            <Text dimColor wrap="wrap">Decisions, tasks and messages land here as agents report.</Text>
+            {isMaster ? <Box marginTop={1}><Text color="claude">{`◇ master · watching ${others.length} other sessions`}</Text></Box> : null}
           </Box>
         )
-      const groups: [string, string, Item[]][] = [
-        ...ORDER.map(k => [`${KINDS[k].icon} ${KINDS[k].label.toUpperCase()}`, KINDS[k].color, list.filter(i => i.kind === k && !i.answer)] as [string, string, Item[]]),
-        ['✓ ANSWERED · waiting for Claude', 'subtle', list.filter(i => i.answer)],
-      ]
-      // Header 2 lines, each section 2, each card 3: show what fits, say what doesn't.
-      let budget = topRows - 4
+      // Header 2 rows, 2 kept for the "+ N more" line; each section a blank and its rule; each card 1 row, 2 with a hint.
+      let left = budget - 4
       const shown = new Set<string>()
       for (const [, , of] of groups) {
         if (!of.length) continue
-        budget -= 2
-        for (const i of of) if ((budget -= 3) >= 0) shown.add(i.id)
+        left -= 2
+        for (const i of of) if ((left -= hintOf(i) ? 2 : 1) >= 0) shown.add(i.id)
       }
       const hidden = list.length - shown.size
+      const counts = [`${open_} open`, list.length > open_ && `${list.length - open_} answered`].filter(Boolean).join(' · ')
       return (
         <Box flexDirection="column" paddingX={padX} paddingTop={1} gap={1}>
           <Box flexDirection="row" gap={2}>
             <Box flexShrink={0}><Text bold>Needs you</Text></Box>
-            <Box flexGrow={1} flexShrink={1}><Text dimColor wrap="truncate-end">{summary(list) || 'all answered, waiting for Claude'}</Text></Box>
+            <Box flexGrow={1} flexShrink={1}><Text dimColor wrap="truncate-end">{counts}</Text></Box>
             {isMaster ? <Box flexShrink={0}><Text color="claude">{narrow ? `◇ ${others.length + 1}` : `◇ master · ${others.length + 1} sessions`}</Text></Box> : null}
           </Box>
           {groups.filter(([, , of]) => of.some(i => shown.has(i.id))).map(([label, color, of]) => (
-            <Box key={`sec-${label}`} flexDirection="column" gap={1} marginTop={1}>
+            <Box key={`sec-${label}`} flexDirection="column">
               {rule(label, color, String(of.length))}
               {of.filter(i => shown.has(i.id)).map(row)}
             </Box>
           ))}
-          {hidden > 0 && <Text color="warning">{`+ ${hidden} more — answer some, or make the pane taller`}</Text>}
+          {hidden > 0 && <Text color="warning" wrap="wrap">{`+ ${hidden} more: answer some, or give the pane more rows`}</Text>}
         </Box>
       )
     }
 
-    // ── Bottom: agents ──────────────────────────────────────────
+    // ── Agents ──────────────────────────────────────────────────
     const agentRow = (ag: AgentInfo, depth: number) => {
       const s = STATUS[ag.status] ?? STATUS.pending
       const a = acts[ag.id]
@@ -650,9 +688,9 @@ export const register: Register = on => {
       const stats = a ? `${ago(now - a.first)} · ${a.calls} calls` : ''
       const line2 = !a ? '' : !live ? '' : stale ? `quiet for ${ago(quiet)} · last: ${a.last}` : `↳ ${a.last} · ${ago(quiet)} ago`
       return (
-        <Box key={`ag-${ag.id}`} flexDirection="column" paddingLeft={1 + depth * 3}>
-          <Box flexDirection="row" gap={2}>
-            <Box flexShrink={0}><Text color={stale ? 'warning' : s.color}>{stale ? '⏸' : s.icon}</Text></Box>
+        <Box key={`ag-${ag.id}`} flexDirection="column" paddingLeft={depth * 2}>
+          <Box flexDirection="row" gap={1}>
+            <Box flexShrink={0} width={2}><Text color={stale ? 'warning' : s.color}>{stale ? '‖' : s.icon}</Text></Box>
             <Box flexGrow={1} flexShrink={1}>
               <Text bold={live} dimColor={!live} wrap="truncate-end">{ag.description || ag.name || ag.type}</Text>
             </Box>
@@ -671,23 +709,23 @@ export const register: Register = on => {
       )
     }
 
+    const live = agents.filter(isLive)
+    const pool = [...live, ...agents.filter(a => !isLive(a)).slice(-3)]
+    const byRank = (x: AgentInfo, y: AgentInfo) => (STATUS[x.status]?.rank ?? 9) - (STATUS[y.status]?.rank ?? 9)
+    // Children right under their parent.
+    const tree: [AgentInfo, number][] = []
+    const walk = (parent: string | undefined, depth: number) =>
+      pool
+        .filter(a => (depth === 0 ? !a.parentId || !pool.some(p => p.id === a.parentId) : a.parentId === parent))
+        .sort(byRank)
+        .forEach(a => {
+          if (tree.some(([t]) => t.id === a.id)) return
+          tree.push([a, depth])
+          walk(a.id, depth + 1)
+        })
+    walk(undefined, 0)
+
     const agentsView = () => {
-      const live = agents.filter(isLive)
-      const done = agents.filter(a => !isLive(a)).slice(-3)
-      const pool = [...live, ...done]
-      const byRank = (x: AgentInfo, y: AgentInfo) => (STATUS[x.status]?.rank ?? 9) - (STATUS[y.status]?.rank ?? 9)
-      // Children right under their parent.
-      const tree: [AgentInfo, number][] = []
-      const walk = (parent: string | undefined, depth: number) =>
-        pool
-          .filter(a => (depth === 0 ? !a.parentId || !pool.some(p => p.id === a.parentId) : a.parentId === parent))
-          .sort(byRank)
-          .forEach(a => {
-            if (tree.some(([t]) => t.id === a.id)) return
-            tree.push([a, depth])
-            walk(a.id, depth + 1)
-          })
-      walk(undefined, 0)
       const running = live.filter(a => a.status === 'running').length
       const waiting = live.filter(a => a.status === 'waiting').length
       const quiet = live.filter(a => a.status === 'running' && acts[a.id] && now - acts[a.id].at > STALE_MS).length
@@ -696,22 +734,22 @@ export const register: Register = on => {
         quiet && `${quiet} quiet`,
         waiting && `${waiting} waiting`,
         agents.length - live.length && `${agents.length - live.length} finished`,
-      ].filter(Boolean).join('  ·  ')
+      ].filter(Boolean).join(' · ')
       return (
-        <Box flexDirection="column" paddingX={padX} gap={1} marginTop={1}>
-          {rule('⚙ AGENTS', 'claude', agents.length ? head : 'none yet')}
-          {tree.length ? <Box flexDirection="column" gap={narrow ? 0 : 1}>{tree.map(([a, d]) => agentRow(a, d))}</Box> : null}
+        <Box flexDirection="column" paddingX={padX} marginTop={1}>
+          {rule('◎ AGENTS', 'claude', agents.length ? head : 'none yet')}
+          {tree.map(([a, d]) => agentRow(a, d))}
         </Box>
       )
     }
 
-    // ── Bottom, master view: the other sessions, then whatever ListAgents reaches ──
+    // ── Master view: the other sessions, then whatever ListAgents reaches ──
     const peerAgent = (sid: string, ag: AgentSnap, n: number) => {
       const s = STATUS[ag.status] ?? STATUS.pending
       const stale = ag.status === 'running' && ag.at != null && now - ag.at > STALE_MS
       return (
-        <Box key={`pa-${sid}-${n}`} flexDirection="row" gap={2} paddingLeft={narrow ? 2 : 4}>
-          <Box flexShrink={0}><Text color={stale ? 'warning' : s.color}>{stale ? '⏸' : s.icon}</Text></Box>
+        <Box key={`pa-${sid}-${n}`} flexDirection="row" gap={1} paddingLeft={2}>
+          <Box flexShrink={0} width={2}><Text color={stale ? 'warning' : s.color}>{stale ? '‖' : s.icon}</Text></Box>
           <Box flexGrow={1} flexShrink={1}>
             <Text wrap="truncate-end">{ag.description}</Text>
           </Box>
@@ -723,16 +761,16 @@ export const register: Register = on => {
     const sessionsView = () => {
       if (!isMaster) return null
       return (
-        <Box flexDirection="column" paddingX={padX} gap={1} marginTop={1}>
+        <Box flexDirection="column" paddingX={padX} marginTop={1}>
           {rule('◇ SESSIONS', 'claude', others.length ? `${others.length} local with this mod` : 'no other local session')}
           {others.map(([sid, s]) => {
             const waiting = s.items.filter(i => !i.answer).length
             return (
               <Box key={`ps-${sid}`} flexDirection="column">
-                <Box flexDirection="row" gap={2} paddingLeft={1}>
+                <Box flexDirection="row" gap={2}>
                   <Box flexShrink={0}><Text bold>{s.name}</Text></Box>
                   <Box flexGrow={1} flexShrink={1}>
-                    <Text dimColor wrap="truncate-end">{[waiting && `${waiting} waiting`, `${s.agents.length} agents`, `seen ${ago(now - s.at)} ago`].filter(Boolean).join('  ·  ')}</Text>
+                    <Text dimColor wrap="truncate-end">{[waiting && `${waiting} waiting`, `${s.agents.length} agents`, `seen ${ago(now - s.at)} ago`].filter(Boolean).join(' · ')}</Text>
                   </Box>
                 </Box>
                 {s.agents.map((a, n) => peerAgent(sid, a, n))}
@@ -740,7 +778,7 @@ export const register: Register = on => {
             )
           })}
           {far.length ? (
-            <Box flexDirection="row" flexWrap="wrap" columnGap={3} paddingLeft={1}>
+            <Box flexDirection="row" flexWrap="wrap" columnGap={3}>
               <Text dimColor>Reachable:</Text>
               {far.map((r, n) => <Text key={`far-${n}`} dimColor wrap="truncate-end">{[r.name, r.kind, r.status].filter(Boolean).join(' · ')}</Text>)}
             </Box>
@@ -749,32 +787,33 @@ export const register: Register = on => {
       )
     }
 
-    // An open card gets the whole pane, never clipped: the comment field and buttons
-    // were cut off at the bottom of a fixed-height box. The pane scrolls if it is longer.
-    if (selected) return <Box flexDirection="column">{detail(selected)}</Box>
-    return (
-      <Box flexDirection="column">
-        <Box flexDirection="column" height={topRows} overflow="hidden">
-          {listView()}
-        </Box>
-        {agentsView()}
-        {sessionsView()}
-        {contextView(await read($, meter))}
-      </Box>
-    )
-
-    function contextView(m: Meter | null) {
+    const contextView = () => {
       if (!m?.parts.length) return null
       return (
-        <Box flexDirection="column" paddingX={padX} gap={1} marginTop={1}>
+        <Box flexDirection="column" paddingX={padX} marginTop={1}>
           {rule('▤ CONTEXT', heat(m.pct, 60, 80), `${m.pct}%${m.compactAt ? ` · compacts at ${k(m.compactAt)}` : ''}`)}
           {/* One Text per part, wrapping as whole chips: no line starting with a stray "·". */}
-          <Box flexDirection="row" flexWrap="wrap" columnGap={3} paddingLeft={1}>
+          <Box flexDirection="row" flexWrap="wrap" columnGap={3}>
             {m.parts.map(p => <Text key={`cx-${p.name}`} dimColor>{`${p.name} ${p.pct}%`}</Text>)}
           </Box>
         </Box>
       )
     }
+
+    // An open card gets the whole pane, never clipped. The pane scrolls if it is longer.
+    if (selected) return <Box flexDirection="column">{detail(selected)}</Box>
+    // Cards come first: the list takes what the sections below leave, and at least 60% of the rows.
+    // The list box has no fixed height, so a short list leaves no dead rows above the agents.
+    const below = 2 + tree.reduce((n, [a]) => n + (acts[a.id] && isLive(a) ? 2 : 1), 0) + (m?.parts.length ? 3 : 0) + (isMaster ? 2 + others.length * 2 : 0)
+    const budget = Math.max(Math.floor(rows * 0.6), rows - below)
+    return (
+      <Box key="body" flexDirection="column" width={width}>
+        {listView(budget)}
+        {agentsView()}
+        {sessionsView()}
+        {contextView()}
+      </Box>
+    )
   })
 }
 
