@@ -2,9 +2,11 @@
 // tasks, messages to send), their live agents and each session's context window.
 // Each Claude session with the radar mod publishes radar-bridge/sessions/<id>.json;
 // an answer clicked here goes back through radar-bridge/inbox/<id>.json.
+// Two views: Master (every chat as a lane: its agents' activity, open cards by kind,
+// context gauge) and Chat (one chat roomy: its cards to answer, agents, context).
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Button, TextareaState, Textarea, TextView } from "gpui-base";
-import { theme, props, appHome, run, exec, checking, watchFolder, writeTextFile, readTextFile, setShared, settings } from "herdr";
+import { theme, props, appHome, run, exec, checking, watchFolder, writeTextFile, readTextFile, setShared, shared, settings, focused, nextCommand } from "herdr";
 import * as fs from "fs/promises";
 
 const LIVE_MS = 60_000; // a session that has not published for this long is gone
@@ -55,6 +57,9 @@ export default class Radar extends View {
     this.commenting = null;
     this.typing = false;
     this.width = 368;
+    this.view = shared("radar.view") === "chat" ? "chat" : "master";
+    this.chatSid = shared("radar.chat") ?? null; // the chat the Chat view shows; follows the focused Claude terminal
+    this.focusTerm = undefined;
     this.input = TextareaState.new({ value: "", placeholder: "Write to Claude about this card…", rows: 2 });
     this.input.set_auto_grow(2, 8);
     // Plain Enter is a new line; only Cmd/Ctrl+Enter sends, so half a comment never reaches Claude.
@@ -75,6 +80,48 @@ export default class Radar extends View {
     });
     // Sessions that stop publishing drop out; ages tick. Data only, never animation.
     cx.timer.every(5000, cx => this.load(cx));
+    // Key commands (keys.json: "alt-r": "radar:view"): view flips Master/Chat; master and chat pick one.
+    cx.spawn(async cx => {
+      for (;;) {
+        const c = await nextCommand();
+        if (c === "master" || c === "chat") this.setView(c, cx);
+        else if (c === "view") this.setView(this.view === "chat" ? "master" : "chat", cx);
+      }
+    });
+    // Focusing a Claude terminal makes its chat the Chat view's chat; a picked chip holds until focus moves.
+    cx.timer.every(1000, cx => this.followFocus(cx));
+  }
+
+  followFocus(cx) {
+    const term = focused()?.terminal ?? null;
+    if (term === this.focusTerm) return;
+    this.focusTerm = term;
+    const s = this.sessions.find(s => s.terminal && s.terminal === term);
+    if (s && s.sid !== this.chatSid) this.pickChat(s.sid, cx);
+  }
+
+  pickChat(sid, cx) {
+    this.chatSid = sid;
+    setShared("radar.chat", sid);
+    cx.notify();
+  }
+
+  setView(view, cx) {
+    this.view = view;
+    setShared("radar.view", view);
+    cx.notify();
+  }
+
+  /** From a Master lane into that chat, optionally with one card open. */
+  openChat(sid, key, cx) {
+    this.openKey = key ?? null;
+    this.commenting = null;
+    this.pickChat(sid, cx);
+    this.setView("chat", cx);
+  }
+
+  chat() {
+    return this.sessions.find(s => s.sid === this.chatSid) ?? this.sessions[0] ?? null;
   }
 
   close() {
@@ -123,6 +170,7 @@ export default class Radar extends View {
     for (const key of nowKeys) if (!this.entered.has(key)) fresh = true;
     this.sessions = next;
     setShared("radar.open", this.cards().filter(c => !c.answer).length);
+    if (this.focusTerm === undefined) this.followFocus(cx);
     cx.notify();
     if (fresh) cx.timer.after(30, cx => { for (const key of nowKeys) this.entered.add(key); cx.notify(); });
     const youngest = Math.max(0, ...next.flatMap(s => s.items.map(i => i.at ?? 0)));
@@ -131,9 +179,9 @@ export default class Radar extends View {
 
   /** Every card of every live session. `number` is its place in its own session,
    *  the same number that session's Needs-you pane shows. */
-  cards() {
+  cards(sessions = this.sessions) {
     const narrow = tier(this.width) === "narrow";
-    const all = this.sessions.flatMap(s =>
+    const all = sessions.flatMap(s =>
       s.items.map((item, n) => {
         const key = `${s.sid}:${item.id}`;
         const sent = this.sent.get(key);
@@ -221,7 +269,6 @@ export default class Radar extends View {
     const hint = card.answer
       ? card.note ? `✎ ${card.note}` : `✓ ${card.answer} · waiting for Claude`
       : card.links ?? (recommended ? `★ ${recommended.label}` : card.source ? `from ${card.source}` : null);
-    const multi = this.sessions.length > 1;
     return this.surface(t, `card-${card.key}`).overflow_hidden()
       .opacity(this.entered.has(card.key) ? 1 : 0).transition("opacity", { duration: 220, easing: "ease-out" })
       .when(isOpen, el => el.border_color(alpha(tone, 0.45)).bg(alpha(t.raised, 0.85)))
@@ -235,9 +282,8 @@ export default class Radar extends View {
           // the whole title, wrapped: a card is its question, never an ellipsis
           .child(div().w_full().text_size(s.type.title).line_height(1.35).font_medium()
             .text_color(card.answer ? t.muted : t.foreground).child(card.title))
-          .when(Boolean(hint) || multi || isFresh, el => el.child(h_flex().gap(8).min_w(0).items_center()
+          .when(Boolean(hint) || isFresh, el => el.child(h_flex().gap(8).min_w(0).items_center()
             .when(isFresh, el => el.child(this.pill(t, `new-${card.key}`, "new", tone)))
-            .when(multi, el => el.child(div().flex_none().text_size(TYPE.meta).text_color(t.accent).child(card.session)))
             .when(Boolean(hint), el => el.child(div().flex_1().min_w(0).truncate().text_size(TYPE.meta).text_color(t.muted).child(hint))))))
         .child(div().flex_none().w(12).text_size(s.type.title).line_height(1.35).text_color(t.dim).child(isOpen ? "▾" : "›")))
       .when(this.failed.has(card.key), el => el.child(div().px(s.pad).pb(8).text_size(TYPE.meta).text_color(t.ansi1)
@@ -269,10 +315,8 @@ export default class Radar extends View {
         v_flex().gap(6).children(choices.map((o, n) => this.choice(t, s, card, o, n, tone))))))
       .when(commenting, el => el.child(this.commentBox(t, s, card)))
       .child(h_flex().gap(8).flex_wrap().items_center()
-        .when(!commenting, el => el.child(this.button(t, `c-${card.key}`, "Comment", "Write to Claude about this card", (_e, cx) => this.startComment(card, cx))))
-        .child(div().flex_1())
-        .when(Boolean(card.terminal), el => el.child(this.button(t, `go-${card.key}`, "Go to session ↗", `Show ${card.session} in its terminal`,
-          () => run("pane.focus", { terminal: card.terminal })))));
+        // "Go to" lives once, in the chat's head above the cards
+        .when(!commenting, el => el.child(this.button(t, `c-${card.key}`, "Comment", "Write to Claude about this card", (_e, cx) => this.startComment(card, cx)))));
   }
 
   /** An answer: label and effect in one target, the recommended one filled with the card's tone. */
@@ -325,17 +369,33 @@ export default class Radar extends View {
       .child(div().flex_1().min_w(0).truncate().text_size(s.type.body).text_color(t.muted).child(entry.item.title));
   }
 
-  agentRow(t, s, session, agent, depth) {
+  /** An agent's state as both views draw it: tone, the animated status mark, and its activity bars. */
+  agentState(t, agent) {
     const quiet = agent.status === "running" && agent.quietMs != null && agent.quietMs > STALE_MS;
     const live = agent.status === "running" || agent.status === "waiting";
     const tone = quiet ? t.blocked : agent.status === "waiting" ? t.blocked : live ? t.working
       : agent.status === "failed" ? t.ansi1 : agent.status === "completed" ? t.done : t.idle;
-    const max = Math.max(1, ...agent.spark);
     const status = live
       ? quiet ? div().text_color(tone).loop("opacity", { from: 0.3, to: 1, period: 1400 }).child("⏸")
         : agent.status === "waiting" ? div().text_color(tone).frames(["◐", "◓", "◑", "◒"], 180).child("◐")
           : svg("mods/radar/ring.svg").size(12).text_color(tone).spin(800)
       : div().text_color(tone).child(agent.status === "completed" ? "✓" : agent.status === "failed" ? "✕" : "○");
+    return { quiet, live, tone, status };
+  }
+
+  /** Activity sparkline: one bar per time slice, growing to its new height. */
+  spark(t, id, agent, tone, height = 12, bar = 3) {
+    const spark = agent.spark ?? [];
+    const max = Math.max(1, ...spark);
+    return h_flex().id(id).flex_none().h(height + 2).gap(1).items_end().px(4).py(1).rounded(4).bg(alpha(t.foreground, 0.05))
+      .children(spark.map((count, n) => div().id(`${id}-${n}`).w(bar).rounded(1)
+        .h(count ? Math.max(2, Math.round((count / max) * height)) : 1)
+        .bg(count ? tone : alpha(t.foreground, 0.12))
+        .transition("height", { duration: 500, easing: "ease-out" })));
+  }
+
+  agentRow(t, s, session, agent, depth) {
+    const { quiet, live, tone, status } = this.agentState(t, agent);
     const last = agent.last?.replace(/\s+/g, " "); // a multi-line command stays one line
     const line = !live ? null : quiet ? `quiet for ${ago(agent.quietMs)} · last: ${last ?? "–"}`
       : last ? `↳ ${last} · ${ago(agent.quietMs ?? 0)} ago` : null;
@@ -348,11 +408,7 @@ export default class Radar extends View {
         .child(div().flex_1().min_w(0).truncate().text_size(s.type.body).font_medium().text_color(live ? t.foreground : t.muted).child(agent.name))
         .when(Boolean(agent.model) && s !== SPACE.narrow, el => el.child(div().flex_none().text_size(TYPE.label).text_color(t.muted).child(agent.model)))
         // activity sparkline: bars that grow to their new height
-        .when(live, el => el.child(h_flex().flex_none().h(14).gap(1).items_end().px(4).py(1).rounded(4).bg(alpha(t.foreground, 0.05))
-          .children(agent.spark.map((count, n) => div().id(`sp-${agent.id}-${n}`).w(3).rounded(1)
-            .h(count ? Math.max(2, Math.round((count / max) * 12)) : 1)
-            .bg(count ? tone : alpha(t.foreground, 0.12))
-            .transition("height", { duration: 500, easing: "ease-out" })))))
+        .when(live, el => el.child(this.spark(t, `sp-${session.sid}-${agent.id}`, agent, tone)))
         // finished agents keep age and calls on their one line; wide panels do it for all
         .when(!line || wide, el => el.child(meta)))
       .when(Boolean(line), el => el.child(h_flex().pl(22).gap(8)
@@ -360,8 +416,8 @@ export default class Radar extends View {
         .when(!wide, el => el.child(meta))));
   }
 
-  agentsView(t, s) {
-    const all = this.sessions.flatMap(s => s.agents.map(a => ({ s, a })));
+  agentsView(t, s, sessions) {
+    const all = sessions.flatMap(s => s.agents.map(a => ({ s, a })));
     const live = all.filter(({ a }) => a.status === "running" || a.status === "waiting" || a.status === "pending");
     const running = live.filter(({ a }) => a.status === "running" && !(a.quietMs > STALE_MS)).length;
     const quiet = live.filter(({ a }) => a.status === "running" && a.quietMs > STALE_MS).length;
@@ -369,12 +425,12 @@ export default class Radar extends View {
     const note = all.length
       ? [`${running} running`, quiet && `${quiet} quiet`, waiting && `${waiting} waiting`, all.length - live.length && `${all.length - live.length} done`].filter(Boolean).join(" · ")
       : "none yet";
-    const multi = this.sessions.length > 1;
+    const multi = sessions.length > 1;
     const rank = a => ({ waiting: 0, running: 1, pending: 2 })[a.status] ?? 5;
     return v_flex().id("agents").gap(6)
       .child(this.sectionHead(t, "agents-head", "⚙ Agents", t.working, note))
       .when(all.length > 0, el => el.child(this.surface(t, "agents-surface").p(4).gap(1).children(
-        this.sessions.flatMap(session => {
+        sessions.flatMap(session => {
           const rows = [...session.agents].sort((x, y) => rank(x) - rank(y))
             .map(a => this.agentRow(t, s, session, a, a.parentId && session.agents.some(p => p.id === a.parentId) ? 1 : 0));
           if (!rows.length) return [];
@@ -391,7 +447,7 @@ export default class Radar extends View {
     const hot = m.pct >= 80, tone = m.pct >= 80 ? t.ansi1 : m.pct >= 60 ? t.ansi3 : t.ansi2;
     const pct = n => `${Math.max(0, Math.min(100, n))}%`; // the bar follows the panel's width by itself
     const note = `${m.pct}%${m.compactAt ? ` · compacts at ${kilo(m.compactAt)}` : ""}${m.turnsLeft != null && m.turnsLeft <= 30 ? ` · ~${m.turnsLeft} turns` : ""}`;
-    const head = this.sessions.length > 1 ? `▤ Context · ${label(session, s === SPACE.narrow)}` : "▤ Context";
+    const head = "▤ Context";
     return v_flex().id(`ctx-${session.sid}`).gap(6)
       .child(this.sectionHead(t, `ctx-head-${session.sid}`, head, tone, note))
       .child(this.surface(t, `ctx-surface-${session.sid}`).px(s.pad).py(10).gap(8)
@@ -406,35 +462,205 @@ export default class Radar extends View {
           .child(div().text_size(TYPE.label).text_color(t.muted).child(`${p.name} ${p.pct}%`))))));
   }
 
-  render(cx) {
-    const t = theme();
-    const now = Date.now();
-    const s = SPACE[tier(this.width)];
-    const cards = this.cards();
+  /** Master | Chat: one segmented control, its choice kept across restarts. */
+  segmented(t, s) {
+    const seg = (view, text, n, about) => {
+      const on = this.view === view;
+      return Button.new(`view-${view}`).h(24).px(s === SPACE.narrow ? 8 : 12).flex().items_center().rounded(6).cursor_pointer()
+        .role("tab").selected(on).set_position(n, 2).accessibility_label(about)
+        .text_size(TYPE.meta).font_medium()
+        .when(on, el => el.bg(t.background).border_1().border_color(alpha(t.foreground, 0.14)).text_color(t.foreground).font_semibold())
+        .when(!on, el => el.text_color(t.muted).hover(st => st.text_color(t.foreground).bg(alpha(t.foreground, 0.06))))
+        .focus(st => st.border_1().border_color(t.accent))
+        .on_click((_e, cx) => this.setView(view, cx))
+        .child(text);
+    };
+    return h_flex().id("view-switch").role("tab_list").flex_none().p(2).gap(2).rounded(8)
+      .bg(alpha(t.foreground, 0.06)).border_1().border_color(alpha(t.foreground, 0.08))
+      .child(seg("master", "Master", 1, "Master: every chat at a glance"))
+      .child(seg("chat", "Chat", 2, "Chat: one chat's cards, agents and context"));
+  }
+
+  /** What a chat is doing, as one tone: waiting on you beats agents at work beats quiet. */
+  chatState(t, session) {
+    const open = session.items.filter(i => !i.answer);
+    const top = ORDER.find(k => open.some(i => i.kind === k));
+    const running = session.agents.filter(a => a.status === "running" || a.status === "waiting");
+    if (top && top !== "later") return { tone: KINDS[top].tone(t), busy: running.length > 0, word: "needs you" };
+    if (running.length) return { tone: t.working, busy: true, word: `${running.length} at work` };
+    return { tone: t.idle, busy: false, word: "quiet" };
+  }
+
+  /** A chat's mark: a ring in its state's tone, spinning while its agents work. */
+  ring(t, id, session, size = 16) {
+    const { tone, busy } = this.chatState(t, session);
+    return div().id(id).relative().flex_none().size(size)
+      .child(div().absolute().top(0).left(0).size(size).rounded(size / 2).border_2().border_color(alpha(tone, busy ? 0.3 : 0.85)))
+      .when(busy, el => el.child(svg("mods/radar/ring.svg").absolute().top(0).left(0).size(size).text_color(tone).spin(1100)))
+      .child(div().absolute().top(size / 2 - 2).left(size / 2 - 2).size(4).rounded(2).bg(tone));
+  }
+
+  /** Chat view, several chats: one chip per chat; the focused Claude terminal picks too. */
+  chatPicker(t, s, current) {
+    return h_flex().id("chat-picker").flex_wrap().gap(6).role("tab_list")
+      .children(this.sessions.map((session, n) => {
+        const on = session.sid === current.sid;
+        const count = session.items.filter(i => !i.answer).length;
+        return Button.new(`pick-${session.sid}`).h(26).max_w(260).pl(6).pr(10).gap(6).flex().items_center().rounded(13).cursor_pointer()
+          .role("tab").selected(on).set_position(n + 1, this.sessions.length)
+          .accessibility_label(`${label(session, false)}${count ? `, ${count} open` : ""}`)
+          .border_1().border_color(on ? alpha(t.accent, 0.6) : alpha(t.foreground, 0.12))
+          .bg(on ? alpha(t.accent, 0.14) : alpha(t.foreground, 0.03))
+          .when(!on, el => el.hover(st => st.bg(alpha(t.foreground, 0.08))))
+          .focus(st => st.border_color(t.accent))
+          .on_click((_e, cx) => this.pickChat(session.sid, cx))
+          .child(this.ring(t, `pick-ring-${session.sid}`, session, 12))
+          .child(div().min_w(0).truncate().text_size(TYPE.meta).font_medium().text_color(on ? t.foreground : t.muted)
+            .child(session.title || `${session.name} · ${String(session.sid).slice(0, 4)}`))
+          .when(count > 0, el => el.child(div().flex_none().text_size(TYPE.label).font_semibold().text_color(on ? t.accent : t.muted).child(String(count))));
+      }));
+  }
+
+  chatView(t, s, now, session) {
+    const cards = this.cards([session]);
     const open = cards.filter(c => !c.answer);
     const answered = cards.filter(c => c.answer);
-    const counts = ORDER.map(k => [k, open.filter(c => c.kind === k).length]).filter(([, n]) => n > 0);
-    const leaving = [...this.leaving.entries()];
+    const leaving = [...this.leaving.entries()].filter(([, e]) => e.sid === session.sid);
     const groups = [
       ...ORDER.map(kind => ({ id: kind, label: `${KINDS[kind].glyph} ${KINDS[kind].label}`, tone: KINDS[kind].tone(t), of: open.filter(c => c.kind === kind) })),
       { id: "answered", label: "✓ Answered", tone: t.done, of: answered, note: "waiting for Claude" },
     ];
+    const { tone, word } = this.chatState(t, session);
+    const head = h_flex().id("chat-head").gap(10).items_center().pt(6).pb(2).px(2).min_w(0)
+      .child(this.ring(t, "chat-ring", session, 18))
+      .child(v_flex().flex_1().min_w(0)
+        .child(div().truncate().text_size(s.type.title + 1).font_semibold().child(session.title || session.name))
+        .child(div().truncate().text_size(TYPE.meta).text_color(t.muted)
+          .child([session.title ? session.name : String(session.sid).slice(0, 4), `started ${ago(now - (session.started ?? now))} ago`].join(" · "))))
+      .when(s !== SPACE.narrow, el => el.child(div().flex_none().text_size(TYPE.label).font_semibold().text_color(tone).child(word.toUpperCase())))
+      .when(Boolean(session.terminal), el => el.child(this.button(t, "chat-go", "Go to ↗", `Show ${label(session, false)} in its terminal`,
+        () => run("pane.focus", { terminal: session.terminal }))));
+    const calm = this.surface(t, "chat-calm").items_center().py(18).px(16).gap(4)
+      .child(div().text_size(s.type.body).font_medium().text_color(t.foreground).child("Nothing waiting on you here"))
+      .child(div().text_size(TYPE.meta).text_color(t.muted).text_center().child("New cards from this chat land at the top."));
+    return v_flex().id("chat-view").gap(s.gap)
+      .when(this.sessions.length > 1, el => el.child(this.chatPicker(t, s, session)))
+      .child(head)
+      .when(cards.length === 0 && leaving.length === 0, el => el.child(calm))
+      .children(groups.filter(g => g.of.length || (g.id !== "answered" && leaving.some(([, e]) => e.item.kind === g.id))).map(g =>
+        v_flex().id(`group-${g.id}`).gap(6)
+          .child(this.sectionHead(t, `head-${g.id}`, g.label, g.tone, g.note ? `${g.of.length} · ${g.note}` : String(g.of.length)))
+          .children(g.of.map(card => this.card(t, s, card, now)))
+          .children(leaving.filter(([, e]) => e.item.kind === g.id).map(([key, e]) => this.leavingRow(t, s, key, e)))))
+      .child(this.agentsView(t, s, [session]))
+      .child(this.contextView(t, s, session) ?? div());
+  }
+
+  /** Master: one lane per chat. Graphical first (state ring, agent activity, context gauge), cards as a count and their titles. */
+  lane(t, s, session, now) {
+    const sid = session.sid;
+    const narrow = s === SPACE.narrow;
+    const open = this.cards([session]).filter(c => !c.answer);
+    const answered = session.items.length - open.length;
+    const counts = ORDER.map(k => [k, open.filter(c => c.kind === k).length]).filter(([, n]) => n > 0);
+    const rank = a => ({ waiting: 0, running: 1, pending: 2 })[a.status] ?? 5;
+    const agents = [...session.agents].sort((x, y) => rank(x) - rank(y));
+    const live = agents.filter(a => a.status === "running" || a.status === "waiting" || a.status === "pending");
+    const shownAgents = live.length ? live.slice(0, 4) : agents.slice(0, 1);
+    const doneCount = agents.length - live.length;
+    const { word, tone: stateTone } = this.chatState(t, session);
+    const m = session.meter;
+    const ctxTone = m ? (m.pct >= 80 ? t.ansi1 : m.pct >= 60 ? t.ansi3 : t.ansi2) : t.dim;
+    const MAX_CARDS = 3;
+
+    const head = Button.new(`lane-head-${sid}`).w_full().flex().flex_row().items_center().gap(10).px(s.pad).py(10).cursor_pointer()
+      .accessibility_label(`Open chat ${label(session, false)}`)
+      .hover(st => st.bg(alpha(t.hover, 0.6))).focus(st => st.bg(alpha(t.accent, 0.14)))
+      .on_click((_e, cx) => this.openChat(sid, null, cx))
+      .child(this.ring(t, `lane-ring-${sid}`, session, 20))
+      .child(v_flex().flex_1().min_w(0).gap(1)
+        .child(div().truncate().text_size(s.type.title).font_semibold().text_color(t.foreground).child(session.title || session.name))
+        .child(div().truncate().text_size(TYPE.meta).text_color(t.muted)
+          .child([session.title ? session.name : String(sid).slice(0, 4), word].join(" · "))))
+      // narrow: the card rows below carry the kinds; the head keeps the name readable
+      .when(!narrow, el => el.child(h_flex().flex_none().gap(4).children(counts.map(([k, n]) =>
+        this.pill(t, `lane-count-${sid}-${k}`, `${KINDS[k].glyph} ${n}`, KINDS[k].tone(t))))))
+      .child(div().flex_none().text_size(s.type.title).text_color(t.dim).child("›"));
+
+    // Agents: the lane's pulse. Bars wider and taller than in Chat view; this is the view's graphic.
+    const agentStrip = v_flex().id(`lane-agents-${sid}`).px(s.pad).gap(4)
+      .children(shownAgents.map(a => {
+        const { live: on, tone, status } = this.agentState(t, a);
+        return h_flex().id(`lane-ag-${sid}-${a.id}`).gap(8).items_center().min_w(0)
+          .child(div().w(14).flex_none().flex().justify_center().text_size(TYPE.meta).child(status))
+          .child(div().flex_1().min_w(0).truncate().text_size(TYPE.meta).text_color(on ? t.foreground : t.muted).child(a.name))
+          .when(on && !narrow, el => el.child(div().flex_none().text_size(TYPE.label).text_color(t.muted).child(`${a.calls} calls`)))
+          .when(on, el => el.child(this.spark(t, `lane-sp-${sid}-${a.id}`, a, tone, 14, narrow ? 3 : 4)))
+          .when(!on, el => el.child(div().flex_none().text_size(TYPE.label).text_color(t.muted).child(`${ago(a.ageMs)} · ${a.calls} calls`)));
+      }))
+      .when(live.length > shownAgents.length || (live.length > 0 && doneCount > 0), el => el.child(div().pl(22).text_size(TYPE.label).text_color(t.muted)
+        .child([live.length > shownAgents.length && `+${live.length - shownAgents.length} more at work`, doneCount && `${doneCount} done`].filter(Boolean).join(" · "))));
+
+    const cardRows = v_flex().id(`lane-cards-${sid}`).px(s.pad - 4).gap(1)
+      .children(open.slice(0, MAX_CARDS).map(card => {
+        const kind = KINDS[card.kind] ?? KINDS.later;
+        return Button.new(`lane-card-${card.key}`).w_full().flex().flex_row().items_center().gap(8).px(4).py(4).rounded(6).cursor_pointer()
+          .accessibility_label(`${kind.label}: ${card.title}`)
+          .hover(st => st.bg(alpha(t.hover, 0.6))).focus(st => st.bg(alpha(t.accent, 0.14)))
+          .on_click((_e, cx) => this.openChat(sid, card.key, cx))
+          .child(div().w(14).flex_none().text_size(TYPE.meta).text_color(kind.tone(t)).child(kind.glyph))
+          .child(div().flex_1().min_w(0).truncate().text_size(s.type.body).text_color(t.foreground).child(card.title));
+      }))
+      .when(open.length > MAX_CARDS || answered > 0, el => el.child(div().pl(26).pt(2).text_size(TYPE.label).text_color(t.muted)
+        .child([open.length > MAX_CARDS && `+${open.length - MAX_CARDS} more`, answered && `${answered} answered`].filter(Boolean).join(" · "))));
+
+    const gauge = m && h_flex().id(`lane-ctx-${sid}`).px(s.pad).gap(8).items_center()
+      .child(div().flex_none().text_size(TYPE.label).font_semibold().text_color(t.muted).child("CTX"))
+      .child(div().id(`lane-bar-${sid}`).relative().flex_1().h(6).rounded(3).bg(alpha(t.foreground, 0.08)).overflow_hidden()
+        .child(div().h_full().rounded(3).w(`${Math.max(0, Math.min(100, m.pct))}%`).bg(ctxTone))
+        .when(Boolean(m.compactPct), el => el.child(div().absolute().top(0).bottom(0).w(2).bg(t.ansi3).left(`${Math.min(100, m.compactPct)}%`))))
+      .child(div().flex_none().text_size(TYPE.label).font_semibold().text_color(m.pct >= 60 ? ctxTone : t.muted)
+        .child(`${m.pct}%${m.turnsLeft != null && m.turnsLeft <= 30 ? ` · ~${m.turnsLeft} turns` : ""}`));
+
+    return this.surface(t, `lane-${sid}`).flex_1().min_w(0).overflow_hidden().pb(10).gap(8)
+      .when(open.some(c => c.kind !== "later"), el => el.border_color(alpha(stateTone, 0.4)))
+      .child(head)
+      .when(shownAgents.length > 0, el => el.child(agentStrip))
+      .when(open.length > 0 || answered > 0, el => el.child(div().mx(s.pad).h(1).bg(alpha(t.foreground, 0.07))).child(cardRows))
+      .when(Boolean(gauge), el => el.child(gauge));
+  }
+
+  masterView(t, s, now) {
+    // Wide panels set lanes two abreast; the rows keep lanes level so a grid reads as one.
+    const cols = this.width >= 640 ? 2 : 1;
+    const lanes = this.sessions.map(session => this.lane(t, s, session, now));
+    const rows = [];
+    for (let n = 0; n < lanes.length; n += cols)
+      rows.push(h_flex().id(`lane-row-${n}`).gap(s.gap).items_start().children([...lanes.slice(n, n + cols), ...(lanes.length - n < cols ? [div().flex_1()] : [])]));
+    return v_flex().id("master-view").gap(s.gap).pt(4).children(rows);
+  }
+
+  render(cx) {
+    const t = theme();
+    const now = Date.now();
+    const s = SPACE[tier(this.width)];
+    const chat = this.chat();
+    const inChat = this.view === "chat" && chat;
+    const open = this.cards(inChat ? [chat] : this.sessions).filter(c => !c.answer);
+    const counts = ORDER.map(k => [k, open.filter(c => c.kind === k).length]).filter(([, n]) => n > 0);
     const bare = props()?.bare === true;
 
-    const header = h_flex().id("radar-head").w_full().max_w(MEASURE).mx_auto().h(bare ? 36 : 44).flex_none().px(s.edge + 4).gap(8).items_center()
+    const header = h_flex().id("radar-head").w_full().max_w(MEASURE).mx_auto().h(bare ? 40 : 46).flex_none().px(s.edge + 2).gap(8).items_center()
       .when(!bare, el => el.border_b(1).border_color(t.border))
-      .child(div().size(7).rounded(4).bg(open.length ? t.ansi3 : t.done)
-        .when(open.length > 0, el => el.loop("opacity", { from: 0.35, to: 1, period: 1600 })))
-      .child(div().flex_none().font_semibold().text_size(s.type.title).child(open.length ? "Needs you" : "Radar"))
+      .child(this.segmented(t, s))
       .child(div().flex_1())
       .child(h_flex().flex_none().gap(4).children(counts.map(([k, n]) => this.pill(t, `count-${k}`, s === SPACE.narrow ? `${KINDS[k].glyph} ${n}` : `${n} ${KINDS[k].short}`, KINDS[k].tone(t)))));
 
     const empty = this.surface(t, "empty").items_center().py(28).px(20).gap(8)
       .child(svg("mods/radar/radar.svg").size(26).text_color(alpha(t.accent, 0.8)).spin(6000))
-      .child(div().text_size(s.type.title).font_medium().text_color(t.foreground).child(this.sessions.length ? "Nothing waiting on you" : "No Claude session connected"))
-      .child(div().max_w(320).text_size(s.type.body).line_height(1.5).text_color(t.muted).text_center().child(this.sessions.length
-        ? "Decisions, tasks and messages land here as Claude and its agents report them."
-        : "Start Claude Code in a Herdr terminal with the radar mod: its cards, agents and context show up here."));
+      .child(div().text_size(s.type.title).font_medium().text_color(t.foreground).child("No Claude session connected"))
+      .child(div().max_w(320).text_size(s.type.body).line_height(1.5).text_color(t.muted).text_center()
+        .child("Start Claude Code in a Herdr terminal with the radar mod: its cards, agents and context show up here."));
 
     return v_flex().id("radar").size_full().min_h(0).overflow_hidden().text_color(t.foreground).text_size(s.type.body)
       .when(!bare, el => el.rounded(10).bg(t.background).border_1().border_color(t.border))
@@ -445,14 +671,9 @@ export default class Radar extends View {
       })
       .child(header)
       .child(v_flex().id("radar-scroll").flex_1().min_h(0).overflow_y_scrollbar().px(s.edge).pb(16).pt(2)
-                .child(v_flex().id("radar-column").w_full().max_w(MEASURE - 2 * s.edge).mx_auto().gap(s.gap)
-          .when(cards.length === 0 && leaving.length === 0, el => el.child(empty))
-          .children(groups.filter(g => g.of.length || leaving.some(([, e]) => (g.id === "answered" ? false : e.item.kind === g.id))).map(g =>
-            v_flex().id(`group-${g.id}`).gap(6)
-              .child(this.sectionHead(t, `head-${g.id}`, g.label, g.tone, g.note ? `${g.of.length} · ${g.note}` : String(g.of.length)))
-              .children(g.of.map(card => this.card(t, s, card, now)))
-              .children(leaving.filter(([, e]) => e.item.kind === g.id).map(([key, e]) => this.leavingRow(t, s, key, e)))))
-          .when(this.sessions.length > 0, el => el.child(this.agentsView(t, s)))
-          .children(this.sessions.map(session => this.contextView(t, s, session)).filter(Boolean))));
+        .child(v_flex().id("radar-column").w_full().max_w(MEASURE - 2 * s.edge).mx_auto().gap(s.gap)
+          .when(!chat, el => el.child(empty))
+          .when(Boolean(chat) && !inChat, el => el.child(this.masterView(t, s, now)))
+          .when(Boolean(inChat), el => el.child(this.chatView(t, s, now, chat)))));
   }
 }
