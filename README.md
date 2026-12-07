@@ -18,15 +18,15 @@ In any Claude Code chat:
 
 Restart the chat, then type `/decisions` if the pane does not open by itself (it opens unasked from 144 terminal columns).
 
-## Master view
-
-Type `/decisions-master` in the session you want to watch from. Its pane then also shows the cards and agents of every other local session running the mod, plus the sessions ListAgents can reach (cloud and Remote Control). Answering another session's card sends the answer to that session. Type it again to turn it off.
-
 For `/deeper` (plugin skills are always prefixed, so this one is linked as a personal skill):
 
 ```
 ln -s ~/.claude/mods/deeper ~/.claude/skills/deeper
 ```
+
+## Master view
+
+Type `/decisions-master` in the session you want to watch from. Its pane then also shows the cards and agents of every other local session running the mod, plus the sessions ListAgents can reach (cloud and Remote Control). Answering another session's card sends the answer to that session. Type it again to turn it off.
 
 ## Update
 
