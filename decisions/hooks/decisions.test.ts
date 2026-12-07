@@ -36,6 +36,7 @@ for (const surface of ['terminal', 'desktop'] as const) {
     await call({ action: 'add', ...DECIDE, agentId: 'ag1' })
     expect((store['session:s1'] as any).items).toHaveLength(2)
     expect((store['session:s1'] as any).name).toBe('personal')
+    expect((store['session:s1'] as any).title).toBeUndefined() // unnamed until a start or prompt carries one
     expect(status).not.toContain('ctx')
     const footer = await $.ui.mount({ plugin: 'decisions', surface, component: 'SessionMode', props: { modes: ['focus'] }, viewport: { columns: 120, rows: 1 } } as never)
     expect(await footer.find({ text: /ctx ▓▓▓▓▓░░░ 62%/ })).toBeDefined()
@@ -189,7 +190,7 @@ for (const terminal of [undefined, 'term-7'] as const) {
     on('session.start', async (_$, e) => e as never)
     on('session.measure', async (_$, e) => e as never)
     on('prompt.submit', async (_$, e) => { prompts.push(e.text); return { text: e.text } as never })
-    on('session.usage' as never, (async () => ({ value: { startedAt: 0, context: { window: 200000, percent: 10, tokens: 20000, breakdown: { rawMaxTokens: 200000, autoCompactThreshold: 160000, categories: [{ name: 'Messages', tokens: 20000, isDeferred: false }] } }, rateLimits: [] } })) as never)
+    on('session.usage' as never, (async () => ({ value: { startedAt: 1_000, context: { window: 200000, percent: 10, tokens: 20000, breakdown: { rawMaxTokens: 200000, autoCompactThreshold: 160000, categories: [{ name: 'Messages', tokens: 20000, isDeferred: false }] } }, rateLimits: [] } })) as never)
     for (const op of ['command.register', 'tool.register', 'ui.open', 'ui.toast', 'ui.status'] as const)
       on(op as never, (async () => ({ value: undefined })) as never)
     const clock = terminal ? mock.clock(on) : undefined
@@ -204,7 +205,9 @@ for (const terminal of [undefined, 'term-7'] as const) {
     on('store.get' as never, (async (_$: unknown, e: { key: string }) => ({ value: store[e.key] })) as never)
     on('store.set' as never, (async (_$: unknown, e: { key: string; value: unknown }) => { store[e.key] = e.value; return { value: undefined } }) as never)
     on('store.keys' as never, (async () => ({ value: Object.keys(store) })) as never)
+    on('classic.UserPromptSubmit' as never, (async () => ({})) as never)
     await $.session.start({ cwd: '/' } as never)
+    await $.classic.UserPromptSubmit({ prompt: 'hi', session_title: 'Ordnung' } as never)
     await $.tool.call({ tool: 'mcp__decisions__item', tool_use_id: 'a', action: 'add', ...DECIDE } as never)
     const snapPath = '/h/.config/herdr-app/radar-bridge/sessions/s1.json'
     if (!terminal) {
@@ -213,7 +216,7 @@ for (const terminal of [undefined, 'term-7'] as const) {
       return
     }
     const snap = JSON.parse(files[snapPath]!)
-    expect(snap).toMatchObject({ v: 1, sid: 's1', name: 'personal', terminal: 'term-7', items: [{ id: '1', kind: 'decide', title: DECIDE.title }] })
+    expect(snap).toMatchObject({ v: 1, sid: 's1', name: 'personal', title: 'Ordnung', started: 1_000, terminal: 'term-7', items: [{ id: '1', kind: 'decide', title: DECIDE.title }] })
     expect(snap.agents[0]).toMatchObject({ id: 'ag1', name: 'Fix dedup', status: 'running', calls: 0 })
     expect(snap.agents[0].spark).toHaveLength(10)
     expect(snap.meter).toMatchObject({ pct: 10, compactPct: 80, parts: [{ name: 'Messages', pct: 10 }] })

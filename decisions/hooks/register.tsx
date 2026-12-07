@@ -24,6 +24,7 @@ const master = atom({ plugin: 'decisions', key: 'master' } as const, false)
 const peers = atom({ plugin: 'decisions', key: 'peers' } as const, {})
 const reachable = atom({ plugin: 'decisions', key: 'reachable' } as const, [])
 const sent = atom({ plugin: 'decisions', key: 'sent' } as const, {})
+const title = atom({ plugin: 'decisions', key: 'title' } as const, null)
 
 const KINDS: Record<Kind, { label: string; icon: string; color: string }> = {
   decide: { label: 'To decide', icon: '◆', color: 'warning' },
@@ -90,6 +91,22 @@ const check = (a: Partial<Item>): string | undefined => {
 
 const base = (p: unknown) => (typeof p === 'string' ? p.split('/').pop() : undefined)
 
+/** How a session is named to others: its chat name, or folder plus short id so two chats in one folder differ. */
+const label = (sid: string, s: Pick<Snapshot, 'name' | 'title'>) => (s.title ? `${s.title} · ${s.name}` : `${s.name} · ${sid.slice(0, 4)}`)
+
+/** Keeps the chat's name as the classic start and prompt events carry it. */
+async function named($: any, e: { session_title?: string }) {
+  const t = e.session_title?.trim()
+  if (t && t !== (await read($, title))) await update($, title, () => t)
+}
+
+/** What every snapshot carries besides its content: the chat's name and when it began. */
+async function who($: any): Promise<Pick<Snapshot, 'title' | 'started'>> {
+  const t = await read($, title)
+  const started = await $.session.usage().then((u: { startedAt: number }) => u.startedAt, () => undefined)
+  return { ...(t ? { title: t } : {}), ...(started ? { started } : {}) }
+}
+
 /** One short line of what a tool call is doing. */
 const describe = (e: Record<string, unknown>): string => {
   const t = String(e.tool)
@@ -124,7 +141,7 @@ async function save($: any, extra?: Partial<Snapshot>) {
     const act = acts[a.id]
     return { description: a.description || a.name || a.type, status: a.status, ...(act ? { last: act.last, at: act.at } : {}) }
   })
-  const snap: Snapshot = { at: Date.now(), name: base(await $.session.root()) ?? sid.slice(0, 8), items: await read($, items), agents, ...extra }
+  const snap: Snapshot = { at: Date.now(), name: base(await $.session.root()) ?? sid.slice(0, 8), ...(await who($)), items: await read($, items), agents, ...extra }
   await $.store.set(`session:${sid}`, snap)
   await publish($, snap.ended === true)
 }
@@ -159,6 +176,8 @@ async function refresh($: any) {
   const sid = await $.session.id()
   const now = Date.now()
   const live = (await snapshots($)).filter(([id, s]) => id !== sid && !s.ended && now - s.at < LIVE_MS)
+  // Stable order: by start, then id; never by the last heartbeat.
+  live.sort(([x, a], [y, b]) => (a.started ?? 0) - (b.started ?? 0) || x.localeCompare(y))
   await update($, peers, () => Object.fromEntries(live))
   // An answer shown ahead of the other session's next publish; dropped once its card is gone.
   const known = new Set(live.flatMap(([id, s]) => s.items.map(i => `${id}:${i.id}`)))
@@ -228,6 +247,7 @@ async function publish($: any, isEnded = false) {
     v: 1,
     sid,
     name: base(await $.session.root()) ?? sid.slice(0, 8),
+    ...(await who($)),
     terminal: await $.env.get('HC_TERMINAL_ID'),
     at: now,
     ...(isEnded ? { ended: true } : {}),
@@ -265,6 +285,9 @@ async function pollInbox($: any) {
 }
 
 export const register: Register = on => {
+  // The chat's name (`/rename`, else the engine's title) rides on the classic start and prompt events.
+  on('classic.SessionStart', async ($, e, next) => { await named($, e); return next(e) })
+  on('classic.UserPromptSubmit', async ($, e, next) => { await named($, e); return next(e) })
   on('session.start', async ($, e, next) => {
     await $.command.register({ name: 'decisions', description: 'Open the Needs-you pane' })
     await $.command.register({ name: 'decisions-master', description: "Toggle master view: every local session's cards and agents in this pane" })
@@ -441,7 +464,7 @@ export const register: Register = on => {
     const far = isMaster ? await read($, reachable) : []
     // In master view another session's card is numbered with ours, its id made unique by the session.
     const theirs = others.flatMap(([sid, s]) =>
-      s.items.map(i => ({ ...i, ...answered[`${sid}:${i.id}`], id: `${sid}:${i.id}`, origin: { sid, session: s.name, id: i.id } })))
+      s.items.map(i => ({ ...i, ...answered[`${sid}:${i.id}`], id: `${sid}:${i.id}`, origin: { sid, session: label(sid, s), id: i.id } })))
     const list = ordered([...(await read($, items)), ...theirs])
     const openId = await read($, open)
     const selected = list.find(i => i.id === openId)
@@ -769,7 +792,7 @@ export const register: Register = on => {
             return (
               <Box key={`ps-${sid}`} flexDirection="column">
                 <Box flexDirection="row" gap={2}>
-                  <Box flexShrink={0}><Text bold>{s.name}</Text></Box>
+                  <Box flexShrink={0}><Text bold>{label(sid, s)}</Text></Box>
                   <Box flexGrow={1} flexShrink={1}>
                     <Text dimColor wrap="truncate-end">{[waiting && `${waiting} waiting`, `${s.agents.length} agents`, `seen ${ago(now - s.at)} ago`].filter(Boolean).join(' · ')}</Text>
                   </Box>

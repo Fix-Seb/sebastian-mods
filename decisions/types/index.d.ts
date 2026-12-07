@@ -40,7 +40,18 @@ export type Meter = {
 export type AgentSnap = { description: string; status: string; last?: string; at?: number }
 
 /** What each session keeps in the store under `session:<id>`, refreshed every 15 s. */
-export type Snapshot = { at: number; name: string; items: Item[]; agents: AgentSnap[]; ended?: boolean }
+export type Snapshot = {
+  at: number
+  /** The workspace folder's name. */
+  name: string
+  /** The chat's own name (`/rename`, else the engine's title); absent until a prompt or start carries one. */
+  title?: string
+  /** When the session began: a stable sort key that heartbeats never change. */
+  started?: number
+  items: Item[]
+  agents: AgentSnap[]
+  ended?: boolean
+}
 
 /** A session ListAgents can reach: local peers, cloud and Remote Control sessions. */
 export type Reachable = { name: string; kind: string; status?: string }
@@ -58,6 +69,7 @@ declare module 'claude-code' {
       peers: Record<string, Snapshot>
       reachable: Reachable[]
       sent: Record<string, { answer: string; note?: string }>
+      title: string | null
     }
   }
 }

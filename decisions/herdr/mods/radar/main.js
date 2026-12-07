@@ -38,12 +38,15 @@ const alpha = (color, amount) =>
     : color;
 
 const ago = ms => (ms < 60_000 ? `${Math.max(0, Math.round(ms / 1000))}s` : ms < 3_600_000 ? `${Math.round(ms / 60_000)}m` : `${(ms / 3_600_000).toFixed(1)}h`);
+/** A session's name for headers: the chat's own name (`/rename`) and its folder; unnamed, folder plus short id
+ *  so two chats in one folder differ. Narrow panels keep the first part alone. */
+const label = (s, narrow) => (s.title ? (narrow ? s.title : `${s.title} · ${s.name}`) : `${s.name} · ${String(s.sid).slice(0, 4)}`);
 const kilo = n => (n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1)}M` : `${Math.round(n / 1000)}k`);
 
 export default class Radar extends View {
   init(_props, cx) {
     this.root = `${appHome()}/radar-bridge`;
-    this.sessions = []; // live snapshots, newest first
+    this.sessions = []; // live snapshots, oldest session first
     this.leaving = new Map(); // key -> { item, sid, at }
     this.entered = new Set(); // card keys that finished their entrance
     this.sent = new Map(); // key -> answer shown before the session confirms it
@@ -95,7 +98,8 @@ export default class Radar extends View {
         // mid-write: the next change reads it whole
       }
     }
-    next.sort((a, b) => b.at - a.at);
+    // Stable order: by session start, then id. Never by `at`, which every 3 s heartbeat moves.
+    next.sort((a, b) => (a.started ?? 0) - (b.started ?? 0) || String(a.sid).localeCompare(String(b.sid)));
     // Cards that disappeared since the last read leave with a fade.
     const nowKeys = new Set(next.flatMap(s => s.items.map(i => `${s.sid}:${i.id}`)));
     for (const s of this.sessions)
@@ -128,11 +132,12 @@ export default class Radar extends View {
   /** Every card of every live session. `number` is its place in its own session,
    *  the same number that session's Needs-you pane shows. */
   cards() {
+    const narrow = tier(this.width) === "narrow";
     const all = this.sessions.flatMap(s =>
       s.items.map((item, n) => {
         const key = `${s.sid}:${item.id}`;
         const sent = this.sent.get(key);
-        return { ...item, ...(sent ? { answer: sent.choice || "comment", note: sent.note } : {}), key, number: n + 1, sid: s.sid, session: s.name, terminal: s.terminal };
+        return { ...item, ...(sent ? { answer: sent.choice || "comment", note: sent.note } : {}), key, number: n + 1, sid: s.sid, session: label(s, narrow), terminal: s.terminal };
       }),
     );
     return ORDER.flatMap(kind => all.filter(c => c.kind === kind));
@@ -374,7 +379,7 @@ export default class Radar extends View {
             .map(a => this.agentRow(t, s, session, a, a.parentId && session.agents.some(p => p.id === a.parentId) ? 1 : 0));
           if (!rows.length) return [];
           return multi
-            ? [div().id(`sess-${session.sid}`).px(8).pt(8).pb(2).text_size(TYPE.label).font_semibold().text_color(t.accent).child(session.name), ...rows]
+            ? [div().id(`sess-${session.sid}`).px(8).pt(8).pb(2).text_size(TYPE.label).font_semibold().text_color(t.accent).truncate().child(label(session, s === SPACE.narrow)), ...rows]
             : rows;
         }))));
   }
@@ -386,9 +391,9 @@ export default class Radar extends View {
     const hot = m.pct >= 80, tone = m.pct >= 80 ? t.ansi1 : m.pct >= 60 ? t.ansi3 : t.ansi2;
     const pct = n => `${Math.max(0, Math.min(100, n))}%`; // the bar follows the panel's width by itself
     const note = `${m.pct}%${m.compactAt ? ` · compacts at ${kilo(m.compactAt)}` : ""}${m.turnsLeft != null && m.turnsLeft <= 30 ? ` · ~${m.turnsLeft} turns` : ""}`;
-    const label = this.sessions.length > 1 ? `▤ Context · ${session.name}` : "▤ Context";
+    const head = this.sessions.length > 1 ? `▤ Context · ${label(session, s === SPACE.narrow)}` : "▤ Context";
     return v_flex().id(`ctx-${session.sid}`).gap(6)
-      .child(this.sectionHead(t, `ctx-head-${session.sid}`, label, tone, note))
+      .child(this.sectionHead(t, `ctx-head-${session.sid}`, head, tone, note))
       .child(this.surface(t, `ctx-surface-${session.sid}`).px(s.pad).py(10).gap(8)
         .child(div().id(`bar-${session.sid}`).relative().h(8).w_full().rounded(4).bg(alpha(t.foreground, 0.08)).overflow_hidden()
           .child(h_flex().h_full().w_full().children(m.parts.map((p, n) => div().id(`seg-${session.sid}-${n}`).h_full().flex_none()
