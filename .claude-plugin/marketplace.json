@@ -7,10 +7,6 @@
     {
       "name": "decisions",
       "source": "./decisions"
-    },
-    {
-      "name": "deeper",
-      "source": "./deeper"
     }
   ]
 }
