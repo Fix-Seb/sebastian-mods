@@ -5,6 +5,7 @@ Personal Claude Code mods.
 | Mod | What it does |
 | --- | --- |
 | `decisions` | Needs-you side pane: every open decision, task and message from a chat and its subagents, an agent overview, and a context/usage meter in the prompt footer. `/decisions-master` turns one session into a master view of every local session |
+| `deeper` | `/deeper:deeper [task]`: restates the task, rewrites it deeper not bigger (expert gap, raw material, methods, outside judge), asks the advisor, waits for a go, then verifies with an outside judge. After Felix Rieseberg's "How to be more ambitious" |
 
 ## Install on a new machine
 
@@ -13,6 +14,7 @@ In any Claude Code chat:
 ```
 /plugin marketplace add Fix-Seb/sebastian-mods
 /plugin install decisions@sebastian-mods
+/plugin install deeper@sebastian-mods
 ```
 
 Restart the chat, then type `/decisions` if the pane does not open by itself (it opens unasked from 144 terminal columns).

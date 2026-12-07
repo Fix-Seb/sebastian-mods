@@ -1,0 +1,6 @@
+{
+  "name": "deeper",
+  "version": "0.1.0",
+  "description": "Rewrites a task deeper, not bigger: expert gap, raw material, methods, outside judge; restates the task, asks the advisor, waits for a go",
+  "author": { "name": "Sebastian Schmid" }
+}

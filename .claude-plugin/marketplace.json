@@ -1,5 +1,16 @@
 {
   "name": "sebastian-mods",
-  "owner": { "name": "Sebastian Schmid" },
-  "plugins": [{ "name": "decisions", "source": "./decisions" }]
+  "owner": {
+    "name": "Sebastian Schmid"
+  },
+  "plugins": [
+    {
+      "name": "decisions",
+      "source": "./decisions"
+    },
+    {
+      "name": "deeper",
+      "source": "./deeper"
+    }
+  ]
 }
