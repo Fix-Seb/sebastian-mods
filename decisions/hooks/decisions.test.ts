@@ -172,9 +172,9 @@ test('narrow pane keeps labels whole', async ($, on) => {
   expect(await ui.find({ text: 'System tools 2%' })).toBeDefined()
   // the content follows the pane up to a readable measure, then stops growing
   const width = async () => ((await ui.find({ key: 'body' })) as any).props.width
-  expect(await width()).toBe(36)
+  expect(await width()).toBeUndefined()
   await ui.redraw({ ...PANE, bodyColumns: 70 } as never)
-  expect(await width()).toBe(70)
+  expect(await width()).toBeUndefined()
   await ui.redraw({ ...PANE, bodyColumns: 160 } as never)
   expect(await width()).toBe(100)
 })
@@ -224,3 +224,43 @@ for (const terminal of [undefined, 'term-7'] as const) {
     expect(JSON.parse(files[snapPath]!).items[0].answer).toBe('Remove')
   })
 }
+
+test('long list and an answered decision', async ($, on) => {
+  const store: Record<string, unknown> = {}
+  on('prompt.submit', async (_$, e) => ({ text: e.text }) as never)
+  on('session.start', async (_$, e) => e as never)
+  on('session.measure', async (_$, e) => e as never)
+  on('session.usage' as never, (async () => ({ value: { startedAt: 0, context: { window: 200000, percent: 10 }, rateLimits: [] } })) as never)
+  for (const op of ['command.register', 'tool.register', 'ui.open', 'ui.toast', 'ui.status', 'clock.every'] as const)
+    on(op as never, (async () => ({ value: undefined })) as never)
+  on('session.id' as never, (async () => ({ value: 's1' })) as never)
+  on('session.root' as never, (async () => ({ value: '/x/p' })) as never)
+  on('agent.list' as never, (async () => ({ value: [] })) as never)
+  on('store.get' as never, (async (_$: unknown, e: { key: string }) => ({ value: store[e.key] })) as never)
+  on('store.set' as never, (async (_$: unknown, e: { key: string; value: unknown }) => { store[e.key] = e.value; return { value: undefined } }) as never)
+  on('store.keys' as never, (async () => ({ value: Object.keys(store) })) as never)
+  await $.session.start({ cwd: '/' } as never)
+  const call = (x: object) => $.tool.call({ tool: 'mcp__decisions__item', tool_use_id: String(Math.random()), ...x } as never) as Promise<any>
+  await call({ action: 'add', ...DECIDE })
+  for (let n = 2; n <= 12; n++) await call({ action: 'add', kind: 'do', title: `Task ${n}`, why: 'x', steps: '1. y' })
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ plugin: 'decisions', surface, component: 'Pane', requestId: 'decisions', props: { ...PANE, scroll: { bodyRows: 48 } }, viewport: { columns: 70, rows: 48 } } as never)
+    // past 9 a card has no hotkey, so its number is drawn; every card still opens
+    expect(await ui.find({ text: '12: ' })).toBeDefined()
+    await ui.press({ key: 'open-12' })
+    expect(await ui.find({ text: 'Task 12' })).toBeDefined()
+    await ui.press({ key: 'back' })
+    // answered: numbered after the open cards, its options shown as text with the choice marked
+    if (surface === 'terminal') { // answered once; the desktop pass draws the answered card
+      await ui.press({ key: 'open-1' })
+      await ui.press({ key: 'opt-1-0' })
+    }
+    expect(await ui.find({ text: /^12: / })).toBeDefined()
+    await ui.press({ key: 'open-1' })
+    expect(await ui.find({ key: 'opt-1-0' })).toBeUndefined()
+    expect(await ui.find({ text: /You chose: Remove/ })).toBeDefined()
+    expect(await ui.find({ text: 'OPTIONS' })).toBeDefined()
+    await ui.press({ key: 'back' })
+    await ui.unmount()
+  }
+})

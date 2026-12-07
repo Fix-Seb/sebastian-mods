@@ -64,10 +64,11 @@ const MEASURE = 100
 export const fit = (cols: number, rows: number) => {
   const narrow = cols < 48
   const padX = narrow ? 1 : 2
-  const width = Math.min(cols, MEASURE)
+  // Below the cap the content fills the pane as before; only past it is a width set.
+  const width = cols > MEASURE ? MEASURE : undefined
   // Narrow wraps a comment onto more lines, so it gets one more row.
   const inputRows = Math.max(3, Math.min(8, Math.floor(rows / 8) + (narrow ? 1 : 0)))
-  return { narrow, wide: cols >= 80, padX, width, room: width - padX * 2, indent: narrow ? 1 : 2, inputRows }
+  return { narrow, wide: cols >= 80, padX, width, room: Math.min(cols, MEASURE) - padX * 2, indent: narrow ? 1 : 2, inputRows }
 }
 
 const summary = (list: Item[]) =>
