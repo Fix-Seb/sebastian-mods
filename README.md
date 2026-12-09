@@ -45,6 +45,8 @@ herdr-app do layout.switch --name main
 
 Inside Herdr (`HC_TERMINAL_ID` set) each session writes its cards, agents and context to `~/.config/herdr-app/radar-bridge/sessions/<id>.json`; an answer clicked in the panel comes back through `radar-bridge/inbox/<id>.json` and reaches Claude like a press in the pane. Outside Herdr none of this runs.
 
+**Shipping.** Each session also notes its own pushes, `gh pr create` / `gh pr merge`, and deploys (gcloud run/functions, vercel, firebase, `npm`/`pnpm run deploy`, n8n workflow publish/activate) from its finished tool calls, and every 60 s asks `gh pr view` for its open PRs' CI, review and merge state. Radar shows one Shipping line per Master tile (failures first, in red) and a timeline in Chat view; a PR row opens on GitHub. Without `gh` or a GitHub login the PR state just stays blank. Patterns live in the `SHIP` table in `decisions/hooks/register.tsx`.
+
 The Herdr panel and bridge are by Paolo Caesar, ported from his `radar` fork of this mod. `herdr/mods/sheet-tabs-radar` is a modified copy of Herdr's shipped `sheet-tabs` mod (Apache License 2.0), with the Radar button added; see `decisions/herdr/NOTICE`.
 
 ## Update

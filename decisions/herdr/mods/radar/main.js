@@ -3,7 +3,7 @@
 // Each Claude session with the radar mod publishes radar-bridge/sessions/<id>.json;
 // an answer clicked here goes back through radar-bridge/inbox/<id>.json.
 // Two views: Master (every chat as a lane: its agents' activity, open cards by kind,
-// context gauge) and Chat (one chat roomy: its cards to answer, agents, context).
+// context gauge, shipping line) and Chat (one chat roomy: its cards to answer, shipping, agents, context).
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Button, TextareaState, Textarea, TextView } from "gpui-base";
 import { theme, props, appHome, run, exec, checking, watchFolder, writeTextFile, readTextFile, setShared, shared, settings, focused, nextCommand } from "herdr";
@@ -43,6 +43,35 @@ const ago = ms => (ms < 60_000 ? `${Math.max(0, Math.round(ms / 1000))}s` : ms <
 /** A session's name for headers: the chat's own name (`/rename`) and its folder; unnamed, folder plus short id
  *  so two chats in one folder differ. Narrow panels keep the first part alone. */
 const label = (s, narrow) => (s.title ? (narrow ? s.title : `${s.title} · ${s.name}`) : `${s.name} · ${String(s.sid).slice(0, 4)}`);
+/** Shipping: what a chat pushed, opened, merged, deployed (radar-bridge `ship`), as short parts.
+ *  One part per PR (its latest state), per deploy target, and the last push; failures first. */
+// Success text is ansi2, not done: done misses 4.5:1 on the light theme's raised surface.
+const REVIEW = { APPROVED: "approved", CHANGES_REQUESTED: "changes requested", REVIEW_REQUIRED: "review needed" };
+const shipping = (t, session, now) => {
+  const ship = session.ship ?? [];
+  const latest = new Map();
+  for (const e of ship) latest.set(e.n ? `pr:${e.repo ?? ""}#${e.n}` : e.kind === "push" ? "push" : `${e.kind}:${e.ref}`, e);
+  const parts = [...latest.values()].map(e => {
+    const failed = e.state === "failed";
+    if (e.kind === "push") return { e, text: `⇡ ${e.ref}${failed ? " ✕" : ""}`, tone: failed ? t.ansi1 : t.muted, red: failed };
+    if (e.kind === "deploy") return { e, text: failed ? `deploy ✕ ${e.ref}` : `deploy ✓ ${ago(now - e.at)}`, tone: failed ? t.ansi1 : t.ansi2, red: failed };
+    const ref = e.ref;
+    if (failed) return { e, text: `${ref} ✕ ${e.kind === "merge" ? "merge failed" : "failed"}`, tone: t.ansi1, red: true };
+    if (e.pr === "merged") return { e, text: `${ref} ✓ merged`, tone: t.ansi2 };
+    if (e.pr === "closed") return { e, text: `${ref} closed`, tone: t.muted };
+    if (e.ci === "fail") return { e, text: `${ref} CI ✕ red`, tone: t.ansi1, red: true, ci: true };
+    if (e.review === "CHANGES_REQUESTED") return { e, text: `${ref} changes requested`, tone: t.ansi3 };
+    if (e.ci === "pending") return { e, text: `${ref} CI ● running`, tone: t.ansi3 };
+    if (e.kind === "merge" && e.auto) return { e, text: `${ref} auto-merge${e.ci === "pass" ? " · CI ✓" : ""}`, tone: t.accent };
+    if (e.ci === "pass") return { e, text: `${ref} CI ✓${e.review === "APPROVED" ? " · approved" : ""}`, tone: t.ansi2 };
+    return { e, text: `${ref} open`, tone: t.muted };
+  });
+  parts.sort((a, b) => Number(Boolean(b.red)) - Number(Boolean(a.red)) || b.e.at - a.e.at);
+  const prs = [...latest.values()].filter(e => e.n && e.state === "ok" && e.pr !== "merged" && e.pr !== "closed").length;
+  const ciRed = parts.filter(p => p.red && p.ci).length;
+  const failed = parts.filter(p => p.red && !p.ci).length;
+  return { parts, prs, ciRed, failed, red: ciRed + failed };
+};
 const kilo = n => (n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1)}M` : `${Math.round(n / 1000)}k`);
 
 export default class Radar extends View {
@@ -464,6 +493,46 @@ export default class Radar extends View {
           .child(div().text_size(TYPE.label).text_color(t.muted).child(`${p.name} ${p.pct}%`))))));
   }
 
+  /** Chat view: this chat's shipping in time order (pushed → PR → CI → review → merged → deployed); a PR row opens it on GitHub. */
+  shipView(t, s, session, now) {
+    const ship = session.ship ?? [];
+    if (!ship.length) return null;
+    const sum = shipping(t, session, now);
+    const verb = { push: "Pushed", pr: "Opened PR", merge: "Merged", deploy: "Deployed" };
+    const glyph = { push: "⇡", pr: "⇄", merge: "⇥", deploy: "▲" };
+    const rows = ship.map((e, n) => {
+      const failed = e.state === "failed";
+      const tone = failed ? t.ansi1 : e.ci === "fail" ? t.ansi1 : e.kind === "deploy" || e.pr === "merged" ? t.ansi2 : t.accent;
+      const what = failed ? `${{ push: "Push", pr: "PR", merge: "Merge", deploy: "Deploy" }[e.kind]} ${e.ref} failed`
+        : e.kind === "merge" && e.auto ? `Auto-merge ${e.ref}` : `${verb[e.kind] ?? e.kind} ${e.ref}`;
+      const status = (e.kind === "pr" || e.kind === "merge") && !failed ? [
+        e.ci && { text: e.ci === "fail" ? "CI ✕ failed" : e.ci === "pending" ? "CI ● running" : "CI ✓ passed", tone: e.ci === "fail" ? t.ansi1 : e.ci === "pending" ? t.ansi3 : t.ansi2 },
+        REVIEW[e.review] && { text: REVIEW[e.review], tone: e.review === "CHANGES_REQUESTED" ? t.ansi3 : e.review === "APPROVED" ? t.ansi2 : t.muted },
+        e.pr && e.pr !== "open" && { text: e.pr, tone: e.pr === "merged" ? t.ansi2 : t.muted },
+      ].filter(Boolean) : [];
+      const sub = [e.title, e.repo].filter(Boolean).join(" · ");
+      const link = typeof e.url === "string" && /^https:\/\//.test(e.url) ? e.url : null;
+      const row = (link ? Button.new(`ship-${session.sid}-${n}`).cursor_pointer().accessibility_label(`Open ${e.ref} on GitHub`)
+        .hover(st => st.bg(alpha(t.hover, 0.6))).focus(st => st.bg(alpha(t.accent, 0.14)))
+        .on_click((_e, cx) => cx.open_url(link)) : div().id(`ship-${session.sid}-${n}`))
+        .w_full().flex().flex_row().items_start().gap(8).px(8).py(6).rounded(8)
+        .child(div().w(14).flex_none().text_size(s.type.body).line_height(1.35).text_color(tone).child(failed ? "✕" : glyph[e.kind] ?? "•"))
+        .child(v_flex().flex_1().min_w(0).gap(2)
+          .child(h_flex().gap(8).min_w(0).items_center()
+            .child(div().flex_1().min_w(0).truncate().text_size(s.type.body).font_medium().text_color(failed ? t.ansi1 : t.foreground).child(what))
+            .when(Boolean(link), el => el.child(div().flex_none().text_size(TYPE.meta).text_color(t.muted).child("↗")))
+            .child(div().flex_none().text_size(TYPE.label).text_color(t.muted).child(ago(now - e.at))))
+          .when(Boolean(sub), el => el.child(div().truncate().text_size(TYPE.meta).text_color(t.muted).child(sub)))
+          .when(status.length > 0, el => el.child(h_flex().flex_wrap().gap_x(10).gap_y(2).children(status.map((p, k) =>
+            div().id(`ship-st-${session.sid}-${n}-${k}`).text_size(TYPE.meta).font_medium().text_color(p.tone).child(p.text))))));
+      return row;
+    });
+    const note = [sum.prs && `${sum.prs} open PR${sum.prs > 1 ? "s" : ""}`, sum.ciRed && `${sum.ciRed} CI red`, sum.failed && `${sum.failed} failed`].filter(Boolean).join(" · ");
+    return v_flex().id(`ship-${session.sid}`).gap(6)
+      .child(this.sectionHead(t, `ship-head-${session.sid}`, "⇡ Shipping", sum.red ? t.ansi1 : t.accent, note))
+      .child(this.surface(t, `ship-surface-${session.sid}`).p(4).gap(1).when(sum.red > 0, el => el.border_color(alpha(t.ansi1, 0.45))).children(rows));
+  }
+
   /** Master | Chat: one segmented control, its choice kept across restarts. */
   segmented(t, s) {
     const seg = (view, text, n, about) => {
@@ -488,6 +557,8 @@ export default class Radar extends View {
     const open = session.items.filter(i => !i.answer);
     const top = ORDER.find(k => open.some(i => i.kind === k));
     const running = session.agents.filter(a => a.status === "running" || a.status === "waiting");
+    const ship = shipping(t, session, Date.now());
+    if (ship.red) return { tone: t.ansi1, busy: running.length > 0, word: ship.ciRed ? "CI red" : "ship failed", red: true };
     if (top && top !== "later") return { tone: KINDS[top].tone(t), busy: running.length > 0, word: "needs you" };
     if (running.length) return { tone: t.working, busy: true, word: `${running.length} at work` };
     return { tone: t.muted, busy: false, word: "quiet" };
@@ -554,6 +625,7 @@ export default class Radar extends View {
           .child(this.sectionHead(t, `head-${g.id}`, g.label, g.tone, g.note ? `${g.of.length} · ${g.note}` : String(g.of.length)))
           .children(g.of.map(card => this.card(t, s, card, now)))
           .children(leaving.filter(([, e]) => e.item.kind === g.id).map(([key, e]) => this.leavingRow(t, s, key, e)))))
+      .child(this.shipView(t, s, session, now) ?? div())
       .child(this.agentsView(t, s, [session]))
       .child(this.contextView(t, s, session) ?? div());
   }
@@ -570,7 +642,8 @@ export default class Radar extends View {
     const live = agents.filter(a => a.status === "running" || a.status === "waiting" || a.status === "pending");
     const shownAgents = live.length ? live.slice(0, 4) : agents.slice(0, 1);
     const doneCount = agents.length - live.length;
-    const { word, tone: stateTone } = this.chatState(t, session);
+    const { word, tone: stateTone, red } = this.chatState(t, session);
+    const ship = shipping(t, session, now);
     const m = session.meter;
     const ctxTone = m ? (m.pct >= 80 ? t.ansi1 : m.pct >= 60 ? t.ansi3 : t.ansi2) : t.dim;
     const MAX_CARDS = 3;
@@ -616,6 +689,15 @@ export default class Radar extends View {
       .when(open.length > MAX_CARDS || answered > 0, el => el.child(div().pl(26).pt(2).text_size(TYPE.label).text_color(t.muted)
         .child([open.length > MAX_CARDS && `+${open.length - MAX_CARDS} more`, answered && `${answered} answered`].filter(Boolean).join(" · "))));
 
+    // Shipping: one slim line (wraps rather than clips), failures first and red; the chat view has the whole story.
+    const SHIP_PARTS = 4;
+    const shipLine = ship.parts.length > 0 && h_flex().id(`lane-ship-${sid}`).px(s.pad).flex_wrap().gap_x(6).gap_y(2).items_center().min_w(0)
+      .children(ship.parts.slice(0, SHIP_PARTS).flatMap((p, n) => [
+        ...(n ? [div().flex_none().text_size(TYPE.meta).text_color(t.dim).child("·")] : []),
+        div().id(`lane-ship-${sid}-${n}`).flex_none().text_size(TYPE.meta).font_medium().text_color(p.tone).child(p.text),
+      ]))
+      .when(ship.parts.length > SHIP_PARTS, el => el.child(div().flex_none().text_size(TYPE.label).text_color(t.muted).child(`+${ship.parts.length - SHIP_PARTS}`)));
+
     const gauge = m && h_flex().id(`lane-ctx-${sid}`).px(s.pad).gap(8).items_center()
       .child(div().flex_none().text_size(TYPE.label).font_semibold().text_color(t.muted).child("CTX"))
       .child(div().id(`lane-bar-${sid}`).relative().flex_1().h(6).rounded(3).bg(alpha(t.foreground, 0.08)).overflow_hidden()
@@ -625,9 +707,10 @@ export default class Radar extends View {
         .child(`${m.pct}%${m.turnsLeft != null && m.turnsLeft <= 30 ? ` · ~${m.turnsLeft} turns` : ""}`));
 
     return this.surface(t, `lane-${sid}`).flex_1().min_w(0).overflow_hidden().pb(10).gap(8)
-      .when(open.some(c => c.kind !== "later"), el => el.border_color(alpha(stateTone, 0.4)))
+      .when(open.some(c => c.kind !== "later") || red, el => el.border_color(alpha(stateTone, red ? 0.6 : 0.4)))
       .child(head)
       .when(shownAgents.length > 0, el => el.child(agentStrip))
+      .when(Boolean(shipLine), el => el.child(shipLine))
       .when(open.length > 0 || answered > 0, el => el.child(div().mx(s.pad).h(1).bg(alpha(t.foreground, 0.07))).child(cardRows))
       .when(Boolean(gauge), el => el.child(gauge));
   }
@@ -651,12 +734,18 @@ export default class Radar extends View {
     const open = this.cards(inChat ? [chat] : this.sessions).filter(c => !c.answer);
     const counts = ORDER.map(k => [k, open.filter(c => c.kind === k).length]).filter(([, n]) => n > 0);
     const bare = props()?.bare === true;
+    const ships = (inChat ? [chat] : this.sessions).map(session => shipping(t, session, now));
+    const prs = ships.reduce((n, x) => n + x.prs, 0), ciRed = ships.reduce((n, x) => n + x.ciRed, 0), shipFailed = ships.reduce((n, x) => n + x.failed, 0);
+    const shipText = [prs && `${prs} PR${prs > 1 ? "s" : ""}`, ciRed && `${ciRed} CI red`, shipFailed && `${shipFailed} failed`].filter(Boolean).join(" · ");
 
     const header = h_flex().id("radar-head").w_full().max_w(MEASURE).mx_auto().h(bare ? 40 : 46).flex_none().px(s.edge + 2).gap(8).items_center()
       .when(!bare, el => el.border_b(1).border_color(t.border))
       .child(this.segmented(t, s))
       .child(div().flex_1())
-      .child(h_flex().flex_none().gap(4).children(counts.map(([k, n]) => this.pill(t, `count-${k}`, s === SPACE.narrow ? `${KINDS[k].glyph} ${n}` : `${n} ${KINDS[k].short}`, KINDS[k].tone(t)))));
+      .child(h_flex().flex_none().gap(4)
+        // narrow has no room for it next to the kind pills; the red tile carries a failure there
+        .when(Boolean(shipText) && s !== SPACE.narrow, el => el.child(this.pill(t, "count-ship", s === SPACE.normal ? [prs && `⇡ ${prs}`, ciRed + shipFailed && `✕ ${ciRed + shipFailed}`].filter(Boolean).join(" ") : shipText, ciRed + shipFailed ? t.ansi1 : t.muted)))
+        .children(counts.map(([k, n]) => this.pill(t, `count-${k}`, s === SPACE.narrow ? `${KINDS[k].glyph} ${n}` : `${n} ${KINDS[k].short}`, KINDS[k].tone(t)))));
 
     const empty = this.surface(t, "empty").items_center().py(28).px(20).gap(8)
       .child(svg("mods/radar/radar.svg").size(26).text_color(alpha(t.accent, 0.8)).spin(6000))

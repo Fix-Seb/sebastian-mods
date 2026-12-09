@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { AgentInfo, Register } from 'claude-code'
 
-import type { Activity, AgentSnap, Item, Kind, Meter, Option, Reachable, Snapshot } from '../types'
+import type { Activity, AgentSnap, Item, Kind, Meter, Option, Reachable, Ship, ShipKind, Snapshot } from '../types'
 
 const PANE = 'decisions'
 const TITLE = 'Needs you'
@@ -25,6 +25,7 @@ const peers = atom({ plugin: 'decisions', key: 'peers' } as const, {})
 const reachable = atom({ plugin: 'decisions', key: 'reachable' } as const, [])
 const sent = atom({ plugin: 'decisions', key: 'sent' } as const, {})
 const title = atom({ plugin: 'decisions', key: 'title' } as const, null)
+const ship = atom({ plugin: 'decisions', key: 'ship' } as const, [])
 
 const KINDS: Record<Kind, { label: string; icon: string; color: string }> = {
   decide: { label: 'To decide', icon: '◆', color: 'warning' },
@@ -141,7 +142,7 @@ async function save($: any, extra?: Partial<Snapshot>) {
     const act = acts[a.id]
     return { description: a.description || a.name || a.type, status: a.status, ...(act ? { last: act.last, at: act.at } : {}) }
   })
-  const snap: Snapshot = { at: Date.now(), name: base(await $.session.root()) ?? sid.slice(0, 8), ...(await who($)), items: await read($, items), agents, ...extra }
+  const snap: Snapshot = { at: Date.now(), name: base(await $.session.root()) ?? sid.slice(0, 8), ...(await who($)), items: await read($, items), agents, ship: await read($, ship), ...extra }
   await $.store.set(`session:${sid}`, snap)
   await publish($, snap.ended === true)
 }
@@ -254,6 +255,7 @@ async function publish($: any, isEnded = false) {
     items: ordered(await read($, items)),
     agents,
     meter: await read($, meter),
+    ship: await read($, ship),
   }
   await $.fs.write(`${root}/sessions/${sid}.json`, JSON.stringify(snapshot)).catch(() => undefined)
 }
@@ -284,7 +286,127 @@ async function pollInbox($: any) {
   }
 }
 
+// ── Shipping ─────────────────────────────────────────────────
+// What this chat shipped, from its own tool calls: pushes, PRs, merges, deploys.
+// Inside Herdr the open PRs' CI, review and merge state come from `gh` every 60 s.
+const SHIP_KEEP = 20
+const GH_PR = /https:\/\/github\.com\/([\w.-]+\/[\w.-]+?)\/pull\/(\d+)/
+const words = (seg: string, after: string) => seg.split(/\s+/).slice(seg.split(/\s+/).indexOf(after) + 1).filter(w => !w.startsWith('-'))
+
+/** One row per pattern, matched against each `&&` / `;` / `|` segment of a Bash command. Extend here. */
+const SHIP: { kind: ShipKind; re: RegExp; read: (m: RegExpMatchArray, seg: string, out: string) => Partial<Ship> }[] = [
+  { kind: 'push', re: /^git\b(?:\s+-C\s+\S+)?\s+push\b(?!.*\s(?:--dry-run|-n)\b)/, read: (_m, seg, out) => ({
+    ref: out.match(/\s(\S+)\s+->\s+(\S+)/)?.[2] ?? words(seg, 'push').at(-1) ?? 'HEAD',
+    repo: out.match(/To (?:https:\/\/|git@)?github\.com[:/]([\w.-]+\/[\w.-]+?)(?:\.git)?\s/)?.[1] }) },
+  { kind: 'pr', re: /^gh\s+pr\s+create\b/, read: (_m, seg, out) => {
+    const u = out.match(GH_PR)
+    const title = seg.match(/(?:--title|-t)\s+["']([^"']+)/)?.[1]
+    return { ...(u ? { ref: `#${u[2]}`, n: Number(u[2]), repo: u[1], url: u[0], pr: 'open' as const } : { ref: 'PR' }), ...(title ? { title } : {}) }
+  } },
+  { kind: 'merge', re: /^gh\s+pr\s+merge\b/, read: (_m, seg, out) => {
+    const u = `${seg} ${out}`.match(GH_PR)
+    const n = u ? Number(u[2]) : Number(words(seg, 'merge')[0]) || undefined
+    const repo = u?.[1] ?? seg.match(/(?:--repo|-R)[\s=]+(\S+)/)?.[1]
+    return { ref: n ? `#${n}` : 'PR', ...(n ? { n } : {}), ...(repo ? { repo } : {}), ...(/--auto\b/.test(seg) ? { auto: true } : {}) }
+  } },
+  { kind: 'deploy', re: /^gcloud\b.*?\brun\s+deploy\s+([\w-]+)/, read: m => ({ ref: `run ${m[1]}` }) },
+  { kind: 'deploy', re: /^gcloud\b.*?\bfunctions\s+deploy\s+([\w-]+)/, read: m => ({ ref: `fn ${m[1]}` }) },
+  { kind: 'deploy', re: /^(?:npx\s+)?vercel(?=\s*$|\s+(?:deploy\b|-))/, read: () => ({ ref: 'vercel' }) },
+  { kind: 'deploy', re: /^(?:npx\s+)?firebase\s+deploy\b/, read: () => ({ ref: 'firebase' }) },
+  { kind: 'deploy', re: /^(npm|pnpm)\s+run\s+deploy\b/, read: m => ({ ref: `${m[1]} deploy` }) },
+]
+
+type ToolDone = { tool_name: string; tool_input: unknown; tool_response?: unknown; error?: string; cwd?: string }
+
+/** The shipping steps one finished tool call took; `failed` from PostToolUseFailure or an interrupted Bash. */
+export function detect(e: ToolDone, failed: boolean, at = Date.now()): Ship[] {
+  const r = e.tool_response as { stdout?: string; stderr?: string; interrupted?: boolean } | undefined
+  const state = failed || r?.interrupted ? 'failed' : 'ok'
+  const i = (e.tool_input ?? {}) as Record<string, unknown>
+  if (/n8n/i.test(e.tool_name) && /activate|publish/i.test(e.tool_name) && !/unpublish|deactivate/i.test(e.tool_name))
+    return [{ kind: 'deploy', ref: `n8n ${i.workflowId ?? i.id ?? i.name ?? 'workflow'}`, at, state }]
+  if (e.tool_name !== 'Bash' || typeof i.command !== 'string') return []
+  const out = failed ? String(e.error ?? '') : `${r?.stdout ?? ''}\n${r?.stderr ?? ''}`
+  const found: Ship[] = []
+  for (const raw of i.command.split(/&&|\|\||[;|\n]/)) {
+    const seg = raw.trim().replace(/^(?:\w+=\S*\s+)+/, '')
+    for (const p of SHIP) {
+      const m = seg.match(p.re)
+      if (m) found.push({ kind: p.kind, ref: '', at, state, ...p.read(m, seg, out) })
+    }
+  }
+  return found.map(s => ((s.kind === 'pr' || s.kind === 'merge') && !s.repo && e.cwd ? { ...s, cwd: e.cwd } : s))
+}
+
+/** Adds steps to the list: a PR's repo carries over to its merge; a success clears the same step's earlier failure. */
+export function record(list: Ship[], found: Ship[]): Ship[] {
+  let next = list
+  for (const s of found) {
+    const known = s.n && !s.repo ? next.find(x => x.n === s.n && x.repo) : undefined
+    const add = known ? { ...s, repo: known.repo, url: s.url ?? known.url } : s
+    if (add.state === 'ok') next = next.filter(x => !(x.state === 'failed' && x.kind === add.kind && x.ref === add.ref))
+    next = [...next, add]
+  }
+  return next.slice(-SHIP_KEEP)
+}
+
+/** CI from statusCheckRollup: no checks is no CI; skipped and neutral pass. */
+const rollup = (checks: unknown): Ship['ci'] => {
+  if (!Array.isArray(checks) || !checks.length) return undefined
+  const word = (c: Record<string, unknown>) => String(c.conclusion || c.state || c.status || '').toUpperCase()
+  if (checks.some(c => ['FAILURE', 'ERROR', 'CANCELLED', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE'].includes(word(c)))) return 'fail'
+  if (checks.some(c => (c.__typename === 'CheckRun' ? c.status !== 'COMPLETED' : ['PENDING', 'EXPECTED'].includes(String(c.state))))) return 'pending'
+  return 'pass'
+}
+
+const prKey = (s: Ship) => `${s.repo ?? s.cwd}#${s.n}`
+
+let shipPolling = false
+/** Asks `gh` about every open PR this chat made or merged; stops at merged/closed. Silent when gh is missing or logged out. */
+async function pollShip($: any) {
+  if (shipPolling) return
+  const open = new Map<string, Ship>()
+  for (const s of await read($, ship))
+    if ((s.kind === 'pr' || s.kind === 'merge') && s.state === 'ok' && s.n && s.pr !== 'merged' && s.pr !== 'closed') open.set(prKey(s), s)
+  if (!open.size) return
+  shipPolling = true
+  try {
+    for (const [key, s] of open) {
+      const got = await $.process.run(
+        ['gh', 'pr', 'view', String(s.n), '--json', 'state,mergedAt,reviewDecision,statusCheckRollup,url,title', ...(s.repo ? ['--repo', s.repo] : [])],
+        { ...(!s.repo && s.cwd ? { cwd: s.cwd } : {}), timeoutMs: 15_000 },
+      ).catch(() => undefined)
+      if (!got || got.exitCode !== 0) continue
+      let j: Record<string, unknown>
+      try { j = JSON.parse(got.stdout) } catch { continue }
+      const ci = rollup(j.statusCheckRollup)
+      const st: Partial<Ship> = {
+        pr: j.state === 'MERGED' ? 'merged' : j.state === 'CLOSED' ? 'closed' : 'open',
+        ...(ci ? { ci } : {}),
+        ...(j.reviewDecision ? { review: String(j.reviewDecision) } : {}),
+        ...(typeof j.url === 'string' ? { url: j.url } : {}),
+        ...(typeof j.title === 'string' ? { title: j.title } : {}),
+      }
+      await update($, ship, l => l.map(x => ((x.kind === 'pr' || x.kind === 'merge') && prKey(x) === key ? { ...x, ...st } : x)))
+    }
+  } finally {
+    shipPolling = false
+  }
+}
+
+async function track($: any, e: ToolDone, failed: boolean) {
+  const found = detect(e, failed)
+  if (!found.length) return
+  await update($, ship, l => record(l, found))
+  if (!(await bridge($))) return
+  await publish($)
+  if (found.some(s => s.n)) void pollShip($).then(() => publish($)).catch(() => undefined)
+}
+
 export const register: Register = on => {
+  // Shipping: the chat's own pushes, PRs, merges and deploys, as they finish.
+  on('classic.PostToolUse', async ($, e, next) => { await track($, e, false).catch(() => undefined); return next(e) })
+  on('classic.PostToolUseFailure', async ($, e, next) => { await track($, e, true).catch(() => undefined); return next(e) })
   // The chat's name (`/rename`, else the engine's title) rides on the classic start and prompt events.
   on('classic.SessionStart', async ($, e, next) => { await named($, e); return next(e) })
   on('classic.UserPromptSubmit', async ($, e, next) => { await named($, e); return next(e) })
@@ -336,6 +458,7 @@ export const register: Register = on => {
     await tidy($)
     const saved = (await $.store.get(`session:${sid}`)) as Snapshot | undefined
     if (saved?.items?.length && !(await read($, items)).length) await update($, items, () => saved.items)
+    if (saved?.ship?.length && !(await read($, ship)).length) await update($, ship, () => saved.ship ?? [])
     if (await $.store.get(`master:${sid}`)) await update($, master, () => true)
     await save($)
     // Redraw the agent overview every 5 s so ages and staleness move.
@@ -347,6 +470,8 @@ export const register: Register = on => {
     if (await bridge($)) {
       $.clock.every(3_000, () => void publish($))
       $.clock.every(1_500, () => void pollInbox($))
+      // Open PRs' CI, review and merge state, from gh; only while the panel can show it.
+      $.clock.every(60_000, () => void pollShip($))
     }
     void $.ui.open({ id: PANE, title: TITLE })
     await measure($)

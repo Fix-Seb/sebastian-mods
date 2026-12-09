@@ -50,7 +50,32 @@ export type Snapshot = {
   started?: number
   items: Item[]
   agents: AgentSnap[]
+  ship?: Ship[]
   ended?: boolean
+}
+
+export type ShipKind = 'push' | 'pr' | 'merge' | 'deploy'
+
+/** One shipping step this chat took (a push, PR, merge or deploy), plus the PR's GitHub state once polled. */
+export type Ship = {
+  kind: ShipKind
+  /** What it shipped: a branch, `#412`, or a deploy target. */
+  ref: string
+  at: number
+  state: 'ok' | 'failed'
+  repo?: string
+  url?: string
+  /** PR number, for `pr` and `merge`. */
+  n?: number
+  /** Where `gh` runs when the repo is unknown. */
+  cwd?: string
+  title?: string
+  /** `gh pr merge --auto`: queued, not merged. */
+  auto?: boolean
+  ci?: 'pending' | 'pass' | 'fail'
+  /** GitHub's reviewDecision: APPROVED, CHANGES_REQUESTED, REVIEW_REQUIRED. */
+  review?: string
+  pr?: 'open' | 'merged' | 'closed'
 }
 
 /** A session ListAgents can reach: local peers, cloud and Remote Control sessions. */
@@ -70,6 +95,7 @@ declare module 'claude-code' {
       reachable: Reachable[]
       sent: Record<string, { answer: string; note?: string }>
       title: string | null
+      ship: Ship[]
     }
   }
 }

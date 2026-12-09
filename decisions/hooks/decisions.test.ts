@@ -267,3 +267,99 @@ test('long list and an answered decision', async ($, on) => {
     await ui.unmount()
   }
 })
+
+// Shipping: the chat's own pushes, PRs, merges and deploys, from PostToolUse / PostToolUseFailure, into the Herdr snapshot.
+const shipSetup = (on: any, gh: (argv: readonly string[]) => unknown) => {
+  const files: Record<string, string> = {}
+  const store: Record<string, unknown> = {}
+  const asked: (readonly string[])[] = []
+  on('session.start', async (_$: unknown, e: unknown) => e as never)
+  on('session.measure', async (_$: unknown, e: unknown) => e as never)
+  on('session.usage' as never, (async () => ({ value: { startedAt: 1_000, context: { window: 200000, percent: 10 }, rateLimits: [] } })) as never)
+  for (const op of ['command.register', 'tool.register', 'ui.open', 'ui.toast', 'ui.status'] as const)
+    on(op as never, (async () => ({ value: undefined })) as never)
+  on('env.get' as never, (async (_$: unknown, e: { name: string }) => ({ value: e.name === 'HOME' ? '/h' : e.name === 'HC_TERMINAL_ID' ? 'term-7' : undefined })) as never)
+  on('fs.write' as never, (async (_$: unknown, e: { path: string; text: string }) => { files[e.path] = e.text; return { value: undefined } }) as never)
+  on('fs.exists' as never, (async (_$: unknown, e: { path: string }) => ({ value: e.path in files })) as never)
+  on('fs.read' as never, (async (_$: unknown, e: { path: string }) => ({ value: files[e.path] })) as never)
+  on('session.id' as never, (async () => ({ value: 's1' })) as never)
+  on('session.root' as never, (async () => ({ value: '/x/personal' })) as never)
+  on('agent.list' as never, (async () => ({ value: [] })) as never)
+  on('store.get' as never, (async (_$: unknown, e: { key: string }) => ({ value: store[e.key] })) as never)
+  on('store.set' as never, (async (_$: unknown, e: { key: string; value: unknown }) => { store[e.key] = e.value; return { value: undefined } }) as never)
+  on('store.keys' as never, (async () => ({ value: Object.keys(store) })) as never)
+  on('process.run' as never, (async (_$: unknown, e: { argv: readonly string[] }) => { asked.push(e.argv); return { value: await gh(e.argv) } }) as never)
+  on('classic.PostToolUse' as never, (async () => ({})) as never)
+  on('classic.PostToolUseFailure' as never, (async () => ({})) as never)
+  return { files, asked, snap: () => JSON.parse(files['/h/.config/herdr-app/radar-bridge/sessions/s1.json']!) }
+}
+// Shapes as a real session raises them (captured with a --plugin-dir mod): stdout carries stderr; a non-zero exit is a failure event.
+const ok = (command: string, stdout = '') => ({ tool_name: 'Bash', tool_input: { command }, tool_response: { stdout, stderr: '', interrupted: false }, tool_use_id: 't', cwd: '/x/personal' })
+const bad = (command: string, error = 'Exit code 1\nboom') => ({ tool_name: 'Bash', tool_input: { command }, tool_use_id: 't', error, is_interrupt: false, cwd: '/x/personal' })
+
+test('shipping: each pattern, failures, gh status, cap', async ($, on) => {
+  const gh = { stdout: JSON.stringify({ state: 'OPEN', reviewDecision: 'REVIEW_REQUIRED', title: 'Ship it', url: 'https://github.com/o/r/pull/412', statusCheckRollup: [{ __typename: 'CheckRun', status: 'COMPLETED', conclusion: 'FAILURE' }, { __typename: 'CheckRun', status: 'IN_PROGRESS', conclusion: '' }] }), exitCode: 0, stderr: '' }
+  const { asked, snap } = shipSetup(on, () => gh)
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/' } as never)
+  const post = (e: object) => $.classic.PostToolUse(e as never)
+  const fail = (e: object) => $.classic.PostToolUseFailure(e as never)
+  await post(ok('cd ~/x && git push -u origin feat-ship', 'To github.com:o/r.git\n * [new branch]      feat-ship -> feat-ship'))
+  await post(ok('gh pr create --title "Ship it" --body x', 'https://github.com/o/r/pull/412\n'))
+  await post(ok('gh pr merge 412 --squash --auto'))
+  await fail(bad('gcloud run deploy api --region europe-west1'))
+  await post(ok('gcloud functions deploy hook --gen2'))
+  await post(ok('vercel --prod'))
+  await post(ok('npx firebase deploy --only hosting'))
+  await post(ok('FOO=1 pnpm run deploy'))
+  await post({ tool_name: 'mcp__claude_ai_n8n__publish_workflow', tool_input: { workflowId: 'wf9' }, tool_response: [{ type: 'text', text: 'ok' }], tool_use_id: 't', cwd: '/' })
+  // not shipping: a dry run, vercel's other commands, unpublishing, a quoted mention, a read
+  await post(ok('git push --dry-run'))
+  await post(ok('vercel env ls'))
+  await post({ tool_name: 'mcp__claude_ai_n8n__unpublish_workflow', tool_input: { workflowId: 'wf9' }, tool_response: 'ok', tool_use_id: 't', cwd: '/' })
+  await post(ok('echo "git push"'))
+  await post({ tool_name: 'Read', tool_input: { file_path: '/a' }, tool_response: {}, tool_use_id: 't', cwd: '/' })
+
+  let ship = snap().ship
+  expect(ship.map((s: any) => `${s.kind} ${s.ref} ${s.state}`)).toEqual([
+    'push feat-ship ok', 'pr #412 ok', 'merge #412 ok', 'deploy run api failed', 'deploy fn hook ok',
+    'deploy vercel ok', 'deploy firebase ok', 'deploy pnpm deploy ok', 'deploy n8n wf9 ok',
+  ])
+  expect(ship[0]).toMatchObject({ repo: 'o/r' })
+  expect(ship[2]).toMatchObject({ n: 412, repo: 'o/r', auto: true }) // the merge takes its PR's repo
+  // gh was asked about the PR right away; red CI wins over a running check
+  await clock.advance(60_000)
+  expect(asked[0]).toEqual(['gh', 'pr', 'view', '412', '--json', 'state,mergedAt,reviewDecision,statusCheckRollup,url,title', '--repo', 'o/r'])
+  ship = snap().ship
+  expect(ship[1]).toMatchObject({ ci: 'fail', review: 'REVIEW_REQUIRED', pr: 'open', title: 'Ship it' })
+  // merged: polled no more
+  gh.stdout = JSON.stringify({ state: 'MERGED', statusCheckRollup: [{ __typename: 'StatusContext', state: 'SUCCESS' }] })
+  await clock.advance(60_000)
+  expect(snap().ship[1]).toMatchObject({ ci: 'pass', pr: 'merged' })
+  const polls = asked.length
+  await clock.advance(120_000)
+  expect(asked.length).toBe(polls)
+  // a later success of the same deploy clears its failure
+  await post(ok('gcloud run deploy api --region europe-west1'))
+  expect(snap().ship.filter((s: any) => s.state === 'failed')).toHaveLength(0)
+  // the last 20 are kept
+  for (let n = 0; n < 25; n++) await post(ok(`git push origin b${n}`))
+  ship = snap().ship
+  expect(ship).toHaveLength(20)
+  expect(ship.at(-1).ref).toBe('b24')
+})
+
+test('shipping: gh missing, logged out or odd is silent', async ($, on) => {
+  let mode = 0
+  const { snap } = shipSetup(on, () => {
+    if (mode === 0) throw new Error('spawn gh ENOENT')
+    if (mode === 1) return { exitCode: 4, stdout: '', stderr: 'To get started with GitHub CLI, please run: gh auth login' }
+    return { exitCode: 0, stdout: 'not json', stderr: '' }
+  })
+  const clock = mock.clock(on)
+  await $.session.start({ cwd: '/' } as never)
+  await $.classic.PostToolUse(ok('gh pr create -t x', 'https://github.com/o/r/pull/7') as never)
+  for (mode = 0; mode < 3; mode++) await clock.advance(60_000)
+  expect(snap().ship).toEqual([expect.objectContaining({ kind: 'pr', ref: '#7', state: 'ok' })])
+  expect(snap().ship[0].ci).toBeUndefined()
+})
